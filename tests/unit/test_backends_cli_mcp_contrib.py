@@ -174,10 +174,34 @@ class TestBackendsCliMcpContrib:
 
         docker_be = create_backend("docker", docker_image="my-org/jaxforge:0.2")
         assert isinstance(docker_be, DockerSandboxBackend)
-        docker_cmd = docker_be.build_command(tmp_path, 30, 1024, allowed_dirs=(tmp_path,))
+        docker_cmd = docker_be.build_command(
+            tmp_path, 0.4, 1024, allowed_dirs=(tmp_path,), intent="load"
+        )
         assert "--network=none" in docker_cmd
         assert "--tmpfs" in docker_cmd
+        assert "--pids-limit=64" in docker_cmd
+        assert any(arg.startswith("--user=") for arg in docker_cmd)
+        assert "--stop-timeout=1" in docker_cmd
+        assert any(
+            arg.startswith("type=bind,source=") and arg.endswith(",readonly")
+            for arg in docker_cmd
+        )
         assert "my-org/jaxforge:0.2" in docker_cmd
+
+        # Subprocess env preserves GPU/OS vars while excluding secret API keys
+        from jaxforge.sandbox.backends import _build_subprocess_env
+
+        with patch.dict(
+            "os.environ",
+            {
+                "CUDA_VISIBLE_DEVICES": "0",
+                "OPENAI_API_KEY": "sk-do-not-pass",
+                "GEMINI_API_KEY": "AIza-do-not-pass",
+            },
+        ):
+            sub_env = _build_subprocess_env(str(tmp_path))
+            assert sub_env["CUDA_VISIBLE_DEVICES"] == "0"
+            assert "OPENAI_API_KEY" not in sub_env and "GEMINI_API_KEY" not in sub_env
 
         real_subproc_run = __import__("subprocess").run
 
@@ -244,6 +268,7 @@ class TestBackendsCliMcpContrib:
 
         fake_modal = ModuleType("modal")
         created_kwargs: dict[str, object] = {}
+        terminated = {"count": 0}
 
         def _fake_modal_create(*args, **kwargs):
             created_kwargs.update(kwargs)
@@ -252,6 +277,9 @@ class TestBackendsCliMcpContrib:
             )
             sb = MagicMock(returncode=0)
             sb.stdout.read.return_value = out.stdout
+            sb.terminate.side_effect = lambda: terminated.__setitem__(
+                "count", terminated["count"] + 1
+            )
             return sb
 
         fake_modal.App = MagicMock()  # type: ignore[attr-defined]
@@ -260,10 +288,19 @@ class TestBackendsCliMcpContrib:
         ModalSandboxBackend._cached_image = None
         with patch.dict(sys.modules, {"modal": fake_modal}):
             modal_out = ModalSandboxBackend().execute(
-                train_code, "train", "train_model", {"dataset": None, "epochs": 7}, None, 10
+                train_code,
+                "train",
+                "train_model",
+                {"dataset": None, "epochs": 7},
+                None,
+                0.5,
+                max_memory_mb=1024,
             )
             assert modal_out == ("trained", {"loss": 0.1, "seen_none": True, "ep": 7})
             assert created_kwargs.get("block_network") is True
+            assert created_kwargs.get("timeout") == 1
+            assert created_kwargs.get("memory") == 1024
+            assert terminated["count"] == 1
             assert isinstance(pickle.dumps(modal_out), bytes)
 
         with pytest.raises(JaxForgeConfigError, match="Unknown execution_backend"):

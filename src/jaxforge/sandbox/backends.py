@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import io
 import json
+import math
 import os
 import pickle
 import secrets
@@ -626,6 +628,43 @@ class ThreadSandboxBackend(ExecutionBackend):
             ) from e
 
 
+_SUBPROCESS_PASSTHROUGH_ENV_VARS: tuple[str, ...] = (
+    "PATH",
+    "PYTHONPATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "CUDA_VISIBLE_DEVICES",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "JAX_PLATFORMS",
+    "XLA_FLAGS",
+    "ROCM_PATH",
+    "VIRTUAL_ENV",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+)
+_READ_ONLY_DOCKER_INTENTS: frozenset[str] = frozenset({"build", "evaluate", "load", "analyze_data"})
+
+
+def _build_subprocess_env(tmp_dir: str) -> dict[str, str]:
+    """Build a minimal subprocess env preserving OS/GPU vars without leaking API keys."""
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": tmp_dir,
+        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
+        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
+    }
+    for key in _SUBPROCESS_PASSTHROUGH_ENV_VARS:
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    return env
+
+
 class SubprocessSandboxBackend(ExecutionBackend):
     """OS-process isolation enforcing CPU/memory rlimits and hard subprocess timeout."""
 
@@ -645,30 +684,62 @@ class SubprocessSandboxBackend(ExecutionBackend):
             for d in (allowed_dirs if allowed_dirs is not None else (Path.cwd(),))
         ]
         runner = (
-            "import base64, json, math, pickle, resource, sys\n"
+            "import base64, json, math, pickle, sys\n"
             "from pathlib import Path\n"
+            "try:\n"
+            "    import resource\n"
+            "except ImportError:\n"
+            "    resource = None\n"
             "from jaxforge.sandbox.namespace import get_execution_namespace\n"
             "payload = pickle.loads(Path(sys.argv[1]).read_bytes())\n"
-            "mem_mb = payload.get('max_memory_mb')\n"
-            "if mem_mb:\n"
-            "    limit = int(mem_mb) * 1024 * 1024\n"
-            "    applied = False\n"
-            "    for rlim_name in ('RLIMIT_DATA', 'RLIMIT_RSS', 'RLIMIT_AS'):\n"
-            "        rlim = getattr(resource, rlim_name, None)\n"
-            "        if rlim is None:\n"
-            "            continue\n"
-            "        try:\n"
-            "            _, hard = resource.getrlimit(rlim)\n"
-            "            eff = limit if hard == resource.RLIM_INFINITY else min(limit, hard)\n"
-            "            resource.setrlimit(rlim, (eff, hard))\n"
-            "            applied = True\n"
-            "            break\n"
-            "        except (ValueError, OSError):\n"
-            "            continue\n"
-            "    if not applied:\n"
-            "        sys.stderr.write('JAXFORGE_RLIMIT_UNSUPPORTED\\n')\n"
             "ns = get_execution_namespace(intent=payload['intent'], "
             "allowed_dirs=tuple(payload['allowed_dirs']))\n"
+            "mem_mb = payload.get('max_memory_mb')\n"
+            "if mem_mb:\n"
+            "    if resource is None:\n"
+            "        sys.stderr.write('JAXFORGE_RLIMIT_UNSUPPORTED\\n')\n"
+            "    else:\n"
+            "        limit = int(mem_mb) * 1024 * 1024\n"
+            "        applied_as = False\n"
+            "        applied_any = False\n"
+            "        vsz_bytes = 0\n"
+            "        try:\n"
+            "            for ln in Path('/proc/self/status').read_text().splitlines():\n"
+            "                if ln.startswith('VmSize:'):\n"
+            "                    vsz_bytes = int(ln.split()[1]) * 1024\n"
+            "                    break\n"
+            "        except OSError:\n"
+            "            vsz_bytes = 0\n"
+            "        rlim_as = getattr(resource, 'RLIMIT_AS', None)\n"
+            "        if rlim_as is not None and vsz_bytes > 0:\n"
+            "            try:\n"
+            "                _, hard = resource.getrlimit(rlim_as)\n"
+            "                target_as = vsz_bytes + limit\n"
+            "                eff = (\n"
+            "                    target_as\n"
+            "                    if hard == resource.RLIM_INFINITY\n"
+            "                    else min(target_as, hard)\n"
+            "                )\n"
+            "                resource.setrlimit(rlim_as, (eff, hard))\n"
+            "                applied_as = True\n"
+            "                applied_any = True\n"
+            "            except (ValueError, OSError):\n"
+            "                pass\n"
+            "        for rlim_name in ('RLIMIT_DATA', 'RLIMIT_RSS'):\n"
+            "            rlim = getattr(resource, rlim_name, None)\n"
+            "            if rlim is None:\n"
+            "                continue\n"
+            "            try:\n"
+            "                _, hard = resource.getrlimit(rlim)\n"
+            "                eff = limit if hard == resource.RLIM_INFINITY else min(limit, hard)\n"
+            "                resource.setrlimit(rlim, (eff, hard))\n"
+            "                applied_any = True\n"
+            "            except (ValueError, OSError):\n"
+            "                continue\n"
+            "        if not applied_any:\n"
+            "            sys.stderr.write('JAXFORGE_RLIMIT_UNSUPPORTED\\n')\n"
+            "        elif not applied_as:\n"
+            "            sys.stderr.write('JAXFORGE_RLIMIT_SOFT\\n')\n"
             "exec(payload['code'], ns)\n"
             "res = ns[payload['fn_name']](**payload['call_args'])\n"
             "import flax.nnx as _nnx, jax as _jax, numpy as _np\n"
@@ -704,12 +775,7 @@ class SubprocessSandboxBackend(ExecutionBackend):
                     capture_output=True,
                     text=True,
                     timeout=timeout_seconds,
-                    env={
-                        "PATH": os.environ.get("PATH", ""),
-                        "HOME": tmp,
-                        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
-                        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
-                    },
+                    env=_build_subprocess_env(tmp),
                 )
             except subprocess.TimeoutExpired as e:
                 raise JaxForgeExecutionError(
@@ -721,6 +787,13 @@ class SubprocessSandboxBackend(ExecutionBackend):
             if "JAXFORGE_RLIMIT_UNSUPPORTED" in proc.stderr:
                 warnings.warn(
                     "OS memory rlimit could not be enforced on this platform.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            elif "JAXFORGE_RLIMIT_SOFT" in proc.stderr:
+                warnings.warn(
+                    "Strict mmap/virtual memory rlimit (RLIMIT_AS) is unavailable on this "
+                    "platform; only soft RLIMIT_DATA/RLIMIT_RSS limits were applied.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -753,8 +826,14 @@ class DockerSandboxBackend(ExecutionBackend):
         timeout_seconds: float,
         max_memory_mb: int | None,
         allowed_dirs: tuple[Path | str, ...] | None = None,
+        intent: str = "train",
     ) -> list[str]:
         mem_flag = f"{max_memory_mb or 2048}m"
+        uid_gid = (
+            f"{os.getuid()}:{os.getgid()}"
+            if hasattr(os, "getuid") and hasattr(os, "getgid") and os.getuid() != 0
+            else "65532:65532"
+        )
         cmd = [
             "docker",
             "run",
@@ -765,8 +844,10 @@ class DockerSandboxBackend(ExecutionBackend):
             "/tmp:rw,noexec,nosuid,size=256m",  # noqa: S108
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
+            "--pids-limit=64",
+            f"--user={uid_gid}",
             f"--memory={mem_flag}",
-            f"--stop-timeout={max(1, int(timeout_seconds))}",
+            f"--stop-timeout={max(1, math.ceil(timeout_seconds))}",
             "-e",
             "HOME=/tmp",
             "-e",
@@ -774,10 +855,19 @@ class DockerSandboxBackend(ExecutionBackend):
             "-v",
             f"{work_dir}:/workspace:rw",
         ]
+        read_only = intent in _READ_ONLY_DOCKER_INTENTS
         for extra_dir in allowed_dirs or ():
             resolved = Path(extra_dir).resolve()
+            resolved_str = str(resolved)
+            if "," in resolved_str:
+                raise JaxForgeConfigError(
+                    f"Docker mount path cannot contain commas: {resolved_str!r}"
+                )
             if resolved.exists():
-                cmd.extend(["-v", f"{resolved}:{resolved}:rw"])
+                mount_spec = f"type=bind,source={resolved_str},target={resolved_str}"
+                if read_only:
+                    mount_spec += ",readonly"
+                cmd.extend(["--mount", mount_spec])
         cmd.extend(
             [
                 "-w",
@@ -807,7 +897,11 @@ class DockerSandboxBackend(ExecutionBackend):
             script = _build_self_contained_runner(payload_b64, out_file=out_file)
             (work_dir / "run_sandbox.py").write_text(script, encoding="utf-8")
             cmd = self.build_command(
-                work_dir, timeout_seconds, max_memory_mb, allowed_dirs=allowed_dirs
+                work_dir,
+                timeout_seconds,
+                max_memory_mb,
+                allowed_dirs=allowed_dirs,
+                intent=intent,
             )
             try:
                 proc = subprocess.run(  # noqa: S603
@@ -865,12 +959,31 @@ class E2BSandboxBackend(ExecutionBackend):
                 "Install with: pip install 'jaxforge[e2b]'."
             ) from e
         CodeValidator.validate(code, intent)
+        if allowed_dirs:
+            warnings.warn(
+                "E2BSandboxBackend runs remotely and does not mount local allowed_dirs.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if max_memory_mb is not None:
+            warnings.warn(
+                "E2BSandboxBackend does not support per-call max_memory_mb overrides.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         payload_b64 = _encode_remote_payload(code, intent, fn_name, call_args)
         marker = f"__JAXFORGE_RESULT_{secrets.token_hex(16)}__:"
         runner_script = _build_self_contained_runner(
             payload_b64, out_file=None, result_marker=marker
         )
-        with Sandbox(timeout=int(timeout_seconds)) as sandbox:
+        sb_kwargs: dict[str, Any] = {"timeout": max(1, math.ceil(timeout_seconds))}
+        try:
+            sig = inspect.signature(Sandbox)
+            if "allow_internet_access" in sig.parameters:
+                sb_kwargs["allow_internet_access"] = False
+        except (TypeError, ValueError):
+            pass
+        with Sandbox(**sb_kwargs) as sandbox:
             execution = sandbox.run_code(runner_script)
             if getattr(execution, "error", None):
                 raise JaxForgeExecutionError(
@@ -898,14 +1011,16 @@ class ModalSandboxBackend(ExecutionBackend):
     """Serverless remote GPU/TPU sandbox backend delegating execution to Modal."""
 
     _cached_image: Any = None
+    _image_lock: threading.Lock = threading.Lock()
 
     @classmethod
     def _get_image(cls, modal_mod: Any) -> Any:
-        if cls._cached_image is None:
-            cls._cached_image = modal_mod.Image.debian_slim().pip_install(
-                "jax", "flax", "optax", "numpy"
-            )
-        return cls._cached_image
+        with cls._image_lock:
+            if cls._cached_image is None:
+                cls._cached_image = modal_mod.Image.debian_slim().pip_install(
+                    "jax", "flax", "optax", "numpy"
+                )
+            return cls._cached_image
 
     def execute(
         self,
@@ -925,6 +1040,12 @@ class ModalSandboxBackend(ExecutionBackend):
                 "Install with: pip install 'jaxforge[modal]'."
             ) from e
         CodeValidator.validate(code, intent)
+        if allowed_dirs:
+            warnings.warn(
+                "ModalSandboxBackend runs remotely and does not mount local allowed_dirs.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         payload_b64 = _encode_remote_payload(code, intent, fn_name, call_args)
         marker = f"__JAXFORGE_RESULT_{secrets.token_hex(16)}__:"
         runner_script = _build_self_contained_runner(
@@ -932,29 +1053,37 @@ class ModalSandboxBackend(ExecutionBackend):
         )
         app = modal.App.lookup("jaxforge-sandbox", create_if_missing=True)
         image = self._get_image(modal)
-        sb = modal.Sandbox.create(
-            "python",
-            "-c",
-            runner_script,
-            app=app,
-            image=image,
-            timeout=int(timeout_seconds),
-            block_network=True,
-        )
-        sb.wait()
-        if sb.returncode != 0:
-            raise JaxForgeExecutionError(
-                f"Modal sandbox error:\n{sb.stderr.read()}",
+        create_kwargs: dict[str, Any] = {
+            "app": app,
+            "image": image,
+            "timeout": max(1, math.ceil(timeout_seconds)),
+            "block_network": True,
+        }
+        if max_memory_mb is not None:
+            create_kwargs["memory"] = max_memory_mb
+        sb = modal.Sandbox.create("python", "-c", runner_script, **create_kwargs)
+        try:
+            sb.wait()
+            if sb.returncode != 0:
+                raise JaxForgeExecutionError(
+                    f"Modal sandbox error:\n{sb.stderr.read()}",
+                    code=code,
+                    attempts=1,
+                )
+            return _decode_stdout_result(
+                sb.stdout.read(),
                 code=code,
-                attempts=1,
+                intent=intent,
+                marker=marker,
+                timeout_seconds=timeout_seconds,
             )
-        return _decode_stdout_result(
-            sb.stdout.read(),
-            code=code,
-            intent=intent,
-            marker=marker,
-            timeout_seconds=timeout_seconds,
-        )
+        finally:
+            terminate_fn = getattr(sb, "terminate", None)
+            if callable(terminate_fn):
+                try:
+                    terminate_fn()
+                except Exception:  # noqa: S110
+                    pass
 
 
 def create_backend(
