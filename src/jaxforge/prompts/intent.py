@@ -4,45 +4,58 @@ import re
 
 from jaxforge.exceptions import JaxForgeIntentError
 
-_INTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "visualize_data",
-        re.compile(r"\b(visuali[zs]e|plot|plotting|graph|chart|draw)\b"),
-    ),
-    (
-        "preprocess_data",
-        re.compile(r"\b(preprocess|normali[zs]e|standardi[zs]e|clean|reshape|augment|split)\b"),
-    ),
-    (
-        "analyze_data",
-        re.compile(r"\b(analy[zs]e|explore|stats?|statistics|summari[zs]e|summary|inspect)\b"),
-    ),
+_INTENT_RULES: tuple[tuple[str, int, re.Pattern[str]], ...] = (
     (
         "load_data",
+        0,
         re.compile(
-            r"\b(load|read|generate|fetch)\s+(the\s+|a\s+)?(data|dataset)\b|\bdataset\b"
+            r"\b(?:load|read|generate|fetch|synthesize|create)\s+"
+            r"(?:the\s+|a\s+|an\s+|synthetic\s+)?(?:data|dataset)\b"
         ),
     ),
     (
+        "visualize_data",
+        1,
+        re.compile(
+            r"\b(?:visuali[zs]e|plot|plotting|chart|draw"
+            r"|graph(?!\s+(?:neural|network|conv|convolutional|attention|transformer|model|embedding|layer)\b))\b"
+        ),
+    ),
+    (
+        "preprocess_data",
+        2,
+        re.compile(r"\b(?:preprocess|normali[zs]e|standardi[zs]e|clean|reshape|augment|split)\b"),
+    ),
+    (
+        "analyze_data",
+        3,
+        re.compile(r"\b(?:analy[zs]e|explore|stats?|statistics|summari[zs]e|summary|inspect)\b"),
+    ),
+    (
         "evaluate",
-        re.compile(r"\b(eval|evaluate|test|assess|validate|benchmark)\b"),
+        4,
+        re.compile(r"\b(?:eval|evaluate|test|assess|validate|benchmark)\b"),
     ),
     (
         "train",
-        re.compile(r"\b(train|fit|finetune|fine-tune)\b"),
+        5,
+        re.compile(r"\b(?:train|fit|finetune|fine-tune)\b"),
     ),
     (
         "save",
-        re.compile(r"\b(save|export)\b"),
+        6,
+        re.compile(r"\b(?:save|export)\b"),
     ),
     (
         "load",
-        re.compile(r"\b(load|restore)\b"),
+        7,
+        re.compile(r"\b(?:load|restore)\b"),
     ),
     (
         "build",
+        8,
         re.compile(
-            r"\b(build|create|make|construct|design|define|modify|change|add|remove|update)\b"
+            r"\b(?:build|create|make|construct|design|define|modify|change|add|remove|update)\b"
         ),
     ),
 )
@@ -57,9 +70,15 @@ class IntentClassifier:
         if not isinstance(prompt, str) or not prompt.strip():
             raise JaxForgeIntentError("Cannot classify an empty prompt.")
         normalized = prompt.lower()
-        for intent, pattern in _INTENT_RULES:
-            if pattern.search(normalized):
-                return intent
+        best: tuple[int, int, str] | None = None
+        for intent, priority, pattern in _INTENT_RULES:
+            match = pattern.search(normalized)
+            if match is not None:
+                cand = (match.start(), priority, intent)
+                if best is None or cand < best:
+                    best = cand
+        if best is not None:
+            return best[2]
         raise JaxForgeIntentError(
             "Unable to determine operation intent from prompt. "
             "Try an explicit action such as 'build', 'train', 'evaluate', 'save', 'load', "

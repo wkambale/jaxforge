@@ -301,3 +301,100 @@ class TestPreviewExploreExport:
             model_name="gemini-3.1-pro",
         )
         assert agent.execute_plan(zero_plan) == "zero-arg-ok"
+
+    @patch("jaxforge.llm.gemini.genai")
+    def test_modify_after_train_diff_insert_explore_nan_scalars_and_profile(self, mock_genai):
+        import warnings
+
+        # 1. apply_unified_diff pure-insertion hunk places lines AFTER old_start (no off-by-one)
+        orig = "line1\nline2\nline3\n"
+        patch_ins = "--- a/model.py\n+++ b/model.py\n@@ -2,0 +3,1 @@\n+inserted\n"
+        assert apply_unified_diff(orig, patch_ins) == "line1\nline2\ninserted\nline3\n"
+
+        # 2. DatasetProfile handles complex arrays without ComplexWarning, bounds large
+        # non-contiguous arrays, and sanitizes keys
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cprof = DatasetProfile.from_dataset({"bad\nkey" + "x" * 80: np.array([1 + 2j, 3 + 4j])})
+            assert not any("ComplexWarning" in w.category.__name__ for w in caught)
+            sole_key = next(iter(cprof.summary))
+            assert "\n" not in sole_key and len(sole_key) <= 64
+            assert cprof.summary[sole_key]["complex"] is True
+        big_nc = np.zeros((400, 400), dtype=np.float32).T
+        big_prof = DatasetProfile.from_dataset(big_nc)
+        assert big_prof.summary["value"]["sampled"] is True
+        assert big_prof.summary["value"]["shape"] == [400, 400]
+
+        # 3. modify() after train() diffs against build_model, NOT train_model
+        build_code = "def build_model(rngs):\n    return 1\n"
+        train_code = (
+            "def train_model(model, dataset=None, epochs=1, learning_rate=1e-3):\n"
+            "    return model, {'accuracy': 0.8}\n"
+        )
+        mod_diff = build_unified_diff(build_code, "def build_model(rngs):\n    return 2\n")
+        mock_genai.GenerativeModel.return_value.generate_content.side_effect = [
+            MagicMock(
+                text=json.dumps(
+                    {"intent": "build", "code": build_code, "description": "initial build"}
+                )
+            ),
+            MagicMock(
+                text=json.dumps(
+                    {"intent": "train", "code": train_code, "description": "train run"}
+                )
+            ),
+            MagicMock(
+                text=json.dumps(
+                    {"intent": "build", "diff": mod_diff, "description": "modified build"}
+                )
+            ),
+        ]
+        agent = jf.JaxForge(jf.JaxForgeConfig(gemini_api_key="test-key", max_retries=1))
+        assert agent.build("Build model") == 1
+        agent.train("Train model", dataset=None)
+        assert agent.modify("Change return to 2") == 2
+
+        # 4. explore() rejects NaN winning over finite scores, accepts np.float32,
+        # propagates JaxForgeApprovalError, and isolates losing trials from tracker
+        t1 = MagicMock(
+            text=json.dumps(
+                {
+                    "intent": "train",
+                    "code": (
+                        "def train_model(model, dataset, epochs=1, learning_rate=1e-3):\n"
+                        "    return 'nan_model', {'accuracy': float('nan')}\n"
+                    ),
+                    "description": "nan trial",
+                }
+            )
+        )
+        t2 = MagicMock(
+            text=json.dumps(
+                {
+                    "intent": "train",
+                    "code": (
+                        "import numpy as np\n"
+                        "def train_model(model, dataset, epochs=1, learning_rate=1e-3):\n"
+                        "    return 'np_model', {'accuracy': np.float32(0.91)}\n"
+                    ),
+                    "description": "np scalar trial",
+                }
+            )
+        )
+        mock_genai.GenerativeModel.return_value.generate_content.side_effect = [t1, t2]
+        exp_agent = jf.JaxForge(jf.JaxForgeConfig(gemini_api_key="test-key", max_retries=1))
+        exp_agent._current_model = "base"
+        exp = exp_agent.explore("Train", dataset=(np.ones((2, 2)), np.zeros((2,))), candidates=2)
+        assert exp.best_candidate.model == "np_model"
+        assert exp.best_candidate.score == pytest.approx(0.91, rel=1e-5)
+        assert len(exp_agent._tracker.records) == 1  # type: ignore[attr-defined]
+
+        with pytest.raises(ValueError, match="integer"):
+            exp_agent.explore("Train", dataset=None, candidates=True)
+
+        # Approval rejection in explore propagates JaxForgeApprovalError immediately
+        mock_genai.GenerativeModel.return_value.generate_content.side_effect = [t2]
+        with pytest.raises(JaxForgeApprovalError):
+            exp_agent.explore(
+                "Train", dataset=None, candidates=2, approve=lambda _p: False
+            )

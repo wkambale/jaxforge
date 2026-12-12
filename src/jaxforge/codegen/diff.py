@@ -76,7 +76,7 @@ def apply_unified_diff(original: str, patch_text: str) -> str:
     result: list[str] = []
     cursor = 0
     for old_start, old_count, new_count, body in hunks:
-        target_idx = 0 if old_count == 0 and old_start == 0 else max(0, old_start - 1)
+        target_idx = old_start if old_count == 0 else max(0, old_start - 1)
         if target_idx < cursor or target_idx > len(orig_lines):
             raise JaxForgeLLMError("Diff hunk offset is out of range for target code.")
         result.extend(orig_lines[cursor:target_idx])
@@ -85,6 +85,17 @@ def apply_unified_diff(original: str, patch_text: str) -> str:
         consumed_new = 0
         for raw_line in body:
             if not raw_line:
+                if (
+                    pos < len(orig_lines)
+                    and orig_lines[pos] == ""
+                    and consumed_old < old_count
+                    and consumed_new < new_count
+                ):
+                    result.append("")
+                    pos += 1
+                    consumed_old += 1
+                    consumed_new += 1
+                    continue
                 raise JaxForgeLLMError("Invalid empty diff line without prefix.")
             if (
                 consumed_old == old_count

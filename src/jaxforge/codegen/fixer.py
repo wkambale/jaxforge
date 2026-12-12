@@ -5,13 +5,19 @@ import re
 from jaxforge.codegen.validator import _CORE_ML_IMPORTS, INTENT_ALLOWED_IMPORTS
 
 _ABS_PATH_RE = re.compile(r'File "([^"]+)"')
+_BARE_UNIX_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:Users|home|var|tmp|etc|opt|root|srv|private)/[^\s'\",;:)}\]]+"
+)
+_BARE_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s'\",;:)}\]]+")
 _API_KEY_RE = re.compile(
     r"AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{20,}|hf_[0-9A-Za-z]{20,}"
-    r"|ghp_[0-9A-Za-z]{20,}|e2b_[0-9A-Za-z_\-]{16,}"
+    r"|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|e2b_[0-9A-Za-z_\-]{16,}"
+    r"|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z\-]{10,}"
+    r"|eyJ[0-9A-Za-z_\-]{10,}\.[0-9A-Za-z_\-]{10,}\.[0-9A-Za-z_\-]{10,}"
 )
 _AUTH_TOKEN_RE = re.compile(
     r"(?i)(\b(?:bearer\s+|x-goog-api-key\s*[=:]\s*|x-api-key\s*[=:]\s*"
-    r"|api[_-]?key\s*[=:]\s*|[?&]key=))([^\s'\",;&]+)"
+    r"|[A-Z0-9_]*(?:api[_-]?key|token|secret|password)\s*[=:]\s*|[?&]key=))([^\s'\",;&]+)"
 )
 _MAX_ERROR_CHARS = 1500
 _MAX_CODE_CHARS = 20000
@@ -34,7 +40,14 @@ def sanitize_error_for_llm(error_message: str) -> str:
         filename = raw_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
         return f'File "<redacted>/{filename}"'
 
+    def _redact_bare_path(match: re.Match[str]) -> str:
+        raw_path = match.group(0)
+        filename = raw_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        return f"<redacted>/{filename}" if filename else "<redacted>"
+
     redacted = _ABS_PATH_RE.sub(_redact_file, cleaned)
+    redacted = _BARE_UNIX_PATH_RE.sub(_redact_bare_path, redacted)
+    redacted = _BARE_WIN_PATH_RE.sub(_redact_bare_path, redacted)
     redacted = _API_KEY_RE.sub("<redacted-api-key>", redacted)
     redacted = _AUTH_TOKEN_RE.sub(r"\1<redacted>", redacted)
     if len(redacted) > _MAX_ERROR_CHARS:
