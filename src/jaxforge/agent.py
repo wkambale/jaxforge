@@ -6,6 +6,7 @@ import asyncio
 import copy
 import math
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -98,6 +99,7 @@ class JaxForge:
         tracker: MetricsTracker | None = None,
     ):
         self.config = config or JaxForgeConfig()
+        self._lock = threading.RLock()
         self._llm: RouterLLM | None = None
         self._llm_cache_key: (
             tuple[str, str, str | None, str | None, str | None, float, int, int] | None
@@ -113,28 +115,29 @@ class JaxForge:
         self._current_model: Any = None
 
     def _get_llm(self) -> RouterLLM:
-        self.config.validate()
-        effective_key = self.config.get_effective_api_key()
-        cache_key = (
-            self.config.resolve_provider(),
-            self.config.resolve_model_id(),
-            self.config.fast_model_name,
-            self.config.base_url,
-            effective_key,
-            float(self.config.temperature),
-            int(self.config.max_output_tokens),
-            int(self.config.timeout_seconds),
-        )
-        if self._llm is None or self._llm_cache_key != cache_key:
-            primary = create_llm(self.config)
-            fast = (
-                create_llm(self.config, model_override=self.config.fast_model_name)
-                if self.config.fast_model_name
-                else None
+        with self._lock:
+            self.config.validate()
+            effective_key = self.config.get_effective_api_key()
+            cache_key = (
+                self.config.resolve_provider(),
+                self.config.resolve_model_id(),
+                self.config.fast_model_name,
+                self.config.base_url,
+                effective_key,
+                float(self.config.temperature),
+                int(self.config.max_output_tokens),
+                int(self.config.timeout_seconds),
             )
-            self._llm = RouterLLM(primary=primary, fast=fast)
-            self._llm_cache_key = cache_key
-        return self._llm
+            if self._llm is None or self._llm_cache_key != cache_key:
+                primary = create_llm(self.config)
+                fast = (
+                    create_llm(self.config, model_override=self.config.fast_model_name)
+                    if self.config.fast_model_name
+                    else None
+                )
+                self._llm = RouterLLM(primary=primary, fast=fast)
+                self._llm_cache_key = cache_key
+            return self._llm
 
     def _log(self, message: str) -> None:
         if self.config.verbose:
@@ -155,22 +158,23 @@ class JaxForge:
         code: str,
         response: dict[str, Any],
     ) -> None:
-        self._last_code = code
-        self._last_response = response
-        if intent == "build":
-            self._last_build_code = code
-        elif intent == "train":
-            self._last_train_code = code
-        elif intent == "evaluate":
-            self._last_eval_code = code
-        self._memory.add_turn("user", user_prompt)
-        self._memory.add_turn("model", str(response.get("description", code)))
-        if intent in ("build", "train"):
-            self._memory.add_model_state(
-                code=code,
-                description=str(response.get("description", "")),
-                intent=intent,
-            )
+        with self._lock:
+            self._last_code = code
+            self._last_response = response
+            if intent == "build":
+                self._last_build_code = code
+            elif intent == "train":
+                self._last_train_code = code
+            elif intent == "evaluate":
+                self._last_eval_code = code
+            self._memory.add_turn("user", user_prompt)
+            self._memory.add_turn("model", str(response.get("description", code)))
+            if intent in ("build", "train"):
+                self._memory.add_model_state(
+                    code=code,
+                    description=str(response.get("description", "")),
+                    intent=intent,
+                )
 
     def preview(
         self,
@@ -815,22 +819,62 @@ class JaxForge:
         return self.visualize_data(prompt, dataset, approve=approve)
 
     async def apreview(
-        self, prompt: str, intent: str | None = None, dataset: Any = None
+        self,
+        prompt: str,
+        intent: str | None = None,
+        dataset: Any = None,
+        diff_mode: bool = False,
     ) -> GeneratedPlan:
-        """Asynchronous wrapper for ``preview()``."""
-        return await asyncio.to_thread(self.preview, prompt, intent, dataset)
+        """Asynchronous thread-safe wrapper for ``preview()``."""
+
+        def _call() -> GeneratedPlan:
+            with self._lock:
+                return self.preview(prompt, intent=intent, dataset=dataset, diff_mode=diff_mode)
+
+        return await asyncio.to_thread(_call)
+
+    async def aexecute_plan(
+        self,
+        plan: GeneratedPlan,
+        runtime_args: dict[str, Any] | None = None,
+        user_prompt: str = "",
+        approve: ApprovalCallback | None = None,
+    ) -> Any:
+        """Asynchronous thread-safe wrapper for ``execute_plan()``."""
+
+        def _call() -> Any:
+            with self._lock:
+                return self.execute_plan(
+                    plan, runtime_args=runtime_args, user_prompt=user_prompt, approve=approve
+                )
+
+        return await asyncio.to_thread(_call)
 
     async def abuild(
         self, prompt: str, dry_run: bool = False, approve: ApprovalCallback | None = None
     ) -> Any:
-        """Asynchronous wrapper for ``build()``."""
-        return await asyncio.to_thread(self.build, prompt, dry_run, approve)
+        """Asynchronous thread-safe wrapper for ``build()``."""
+
+        def _call() -> Any:
+            with self._lock:
+                return self.build(prompt, dry_run=dry_run, approve=approve)
+
+        return await asyncio.to_thread(_call)
 
     async def amodify(
-        self, prompt: str, dry_run: bool = False, approve: ApprovalCallback | None = None
+        self,
+        prompt: str,
+        dry_run: bool = False,
+        approve: ApprovalCallback | None = None,
+        use_diff: bool = True,
     ) -> Any:
-        """Asynchronous wrapper for ``modify()``."""
-        return await asyncio.to_thread(self.modify, prompt, dry_run, approve)
+        """Asynchronous thread-safe wrapper for ``modify()``."""
+
+        def _call() -> Any:
+            with self._lock:
+                return self.modify(prompt, dry_run=dry_run, approve=approve, use_diff=use_diff)
+
+        return await asyncio.to_thread(_call)
 
     async def atrain(
         self,
@@ -839,8 +883,13 @@ class JaxForge:
         dry_run: bool = False,
         approve: ApprovalCallback | None = None,
     ) -> Any:
-        """Asynchronous wrapper for ``train()``."""
-        return await asyncio.to_thread(self.train, prompt, dataset, dry_run, approve)
+        """Asynchronous thread-safe wrapper for ``train()``."""
+
+        def _call() -> Any:
+            with self._lock:
+                return self.train(prompt, dataset=dataset, dry_run=dry_run, approve=approve)
+
+        return await asyncio.to_thread(_call)
 
     async def aevaluate(
         self,
@@ -849,8 +898,77 @@ class JaxForge:
         dry_run: bool = False,
         approve: ApprovalCallback | None = None,
     ) -> Any:
-        """Asynchronous wrapper for ``evaluate()``."""
-        return await asyncio.to_thread(self.evaluate, prompt, dataset, dry_run, approve)
+        """Asynchronous thread-safe wrapper for ``evaluate()``."""
+
+        def _call() -> Any:
+            with self._lock:
+                return self.evaluate(prompt, dataset=dataset, dry_run=dry_run, approve=approve)
+
+        return await asyncio.to_thread(_call)
+
+    async def aexplore(
+        self,
+        prompt: str,
+        dataset: Any,
+        metric: str = "accuracy",
+        maximize: bool = True,
+        candidates: int = 3,
+        approve: ApprovalCallback | None = None,
+    ) -> ExperimentResult:
+        """Asynchronous thread-safe wrapper for ``explore()``."""
+
+        def _call() -> ExperimentResult:
+            with self._lock:
+                return self.explore(
+                    prompt,
+                    dataset=dataset,
+                    metric=metric,
+                    maximize=maximize,
+                    candidates=candidates,
+                    approve=approve,
+                )
+
+        return await asyncio.to_thread(_call)
+
+    async def asave(
+        self, name: str, dry_run: bool = False, approve: ApprovalCallback | None = None
+    ) -> Any:
+        """Asynchronous thread-safe wrapper for ``save()``."""
+
+        def _call() -> Any:
+            with self._lock:
+                return self.save(name, dry_run=dry_run, approve=approve)
+
+        return await asyncio.to_thread(_call)
+
+    async def aload(
+        self, name: str, dry_run: bool = False, approve: ApprovalCallback | None = None
+    ) -> Any:
+        """Asynchronous thread-safe wrapper for ``load()``."""
+
+        def _call() -> Any:
+            with self._lock:
+                return self.load(name, dry_run=dry_run, approve=approve)
+
+        return await asyncio.to_thread(_call)
+
+    async def arun(
+        self,
+        prompt: str,
+        dataset: Any = None,
+        name: str | None = None,
+        dry_run: bool = False,
+        approve: ApprovalCallback | None = None,
+    ) -> Any:
+        """Asynchronous thread-safe wrapper for ``run()``."""
+
+        def _call() -> Any:
+            with self._lock:
+                return self.run(
+                    prompt, dataset=dataset, name=name, dry_run=dry_run, approve=approve
+                )
+
+        return await asyncio.to_thread(_call)
 
     def export_project(
         self,
@@ -858,69 +976,76 @@ class JaxForge:
         package_name: str = "generated_model",
     ) -> Path:
         """Export the last built, training, and evaluation code as a standalone Python package."""
-        model_code = self._last_build_code
-        if not model_code:
-            raise JaxForgeError("No generated model code available to export. Call build() first.")
-        desc = (
-            str(self._last_response["description"])
-            if self._last_response and "description" in self._last_response
-            else "Standalone JAX model exported by Jax Forge."
-        )
-        return write_project_package(
-            output_dir=output_dir,
-            model_code=model_code,
-            train_code=self._last_train_code,
-            eval_code=self._last_eval_code,
-            package_name=package_name,
-            description=desc,
-            framework=self.config.framework,
-        )
+        with self._lock:
+            model_code = self._last_build_code
+            if not model_code:
+                raise JaxForgeError(
+                    "No generated model code available to export. Call build() first."
+                )
+            desc = (
+                str(self._last_response["description"])
+                if self._last_response and "description" in self._last_response
+                else "Standalone JAX model exported by Jax Forge."
+            )
+            return write_project_package(
+                output_dir=output_dir,
+                model_code=model_code,
+                train_code=self._last_train_code,
+                eval_code=self._last_eval_code,
+                package_name=package_name,
+                description=desc,
+                framework=self.config.framework,
+            )
 
     def usage_summary(self) -> dict[str, Any]:
         """Return aggregated token and latency telemetry for LLM calls in this session."""
-        if self._llm is None:
+        with self._lock:
+            if self._llm is None:
+                return {
+                    "calls": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "total_latency_ms": 0.0,
+                }
+            hist = list(self._llm.usage_history)
             return {
-                "calls": 0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "total_latency_ms": 0.0,
+                "calls": len(hist),
+                "prompt_tokens": sum(u.prompt_tokens for u in hist),
+                "completion_tokens": sum(u.completion_tokens for u in hist),
+                "total_tokens": sum(u.total_tokens for u in hist),
+                "total_latency_ms": round(sum(u.latency_ms for u in hist), 2),
             }
-        hist = self._llm.usage_history
-        return {
-            "calls": len(hist),
-            "prompt_tokens": sum(u.prompt_tokens for u in hist),
-            "completion_tokens": sum(u.completion_tokens for u in hist),
-            "total_tokens": sum(u.total_tokens for u in hist),
-            "total_latency_ms": round(sum(u.latency_ms for u in hist), 2),
-        }
 
     def explain(self) -> str:
         """Return a plain-English explanation of the last generated code."""
-        if not self._last_code:
-            return "No code has been generated yet. Call jf.build() first."
-        if self._last_response and "description" in self._last_response:
-            return str(self._last_response["description"])
-        return "No explanation available for the last operation."
+        with self._lock:
+            if not self._last_code:
+                return "No code has been generated yet. Call jf.build() first."
+            if self._last_response and "description" in self._last_response:
+                return str(self._last_response["description"])
+            return "No explanation available for the last operation."
 
     def show_code(self) -> str:
         """Return the raw generated Python code from the last operation."""
-        if not self._last_code:
-            return "No code has been generated yet."
-        return self._last_code
+        with self._lock:
+            if not self._last_code:
+                return "No code has been generated yet."
+            return self._last_code
 
     def reset(self) -> None:
         """Clear all conversation history, cached LLM client, and model state."""
-        self._memory.reset()
-        self._current_model = None
-        self._last_code = None
-        self._last_build_code = None
-        self._last_train_code = None
-        self._last_eval_code = None
-        self._last_response = None
-        self._llm = None
-        self._llm_cache_key = None
-        self._log("Session reset. Memory and cached LLM client cleared.")
+        with self._lock:
+            self._memory.reset()
+            self._current_model = None
+            self._last_code = None
+            self._last_build_code = None
+            self._last_train_code = None
+            self._last_eval_code = None
+            self._last_response = None
+            self._llm = None
+            self._llm_cache_key = None
+            self._log("Session reset. Memory and cached LLM client cleared.")
 
 
 JaxGemini = JaxForge

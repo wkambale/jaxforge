@@ -10,7 +10,7 @@ from typing import Any
 import jaxforge
 from jaxforge.codegen.validator import CodeValidator
 from jaxforge.contrib.sharding import device_summary
-from jaxforge.exceptions import JaxForgeError
+from jaxforge.exceptions import JaxForgeConfigError, JaxForgeError
 from jaxforge.sandbox.backends import safe_repr
 from jaxforge.sandbox.executor import SandboxExecutor
 
@@ -70,7 +70,9 @@ def tool_run_sandboxed_jax(
         }
 
     default_args: dict[str, Any] = {}
-    if intent in ("analyze_data", "preprocess_data", "evaluate"):
+    if intent == "evaluate":
+        default_args = {"model": None, "dataset": None}
+    elif intent in ("analyze_data", "preprocess_data"):
         default_args = {"dataset": None}
 
     try:
@@ -87,22 +89,35 @@ def tool_run_sandboxed_jax(
             )
         rendered = safe_repr(result, timeout_seconds=2.0, max_chars=MAX_MCP_RESULT_CHARS)
         return {"ok": True, "result_repr": rendered}
-    except (JaxForgeError, ValueError, TypeError) as exc:
+    except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
 
-def serve_stdio() -> None:
-    """Launch an MCP stdio server if the optional 'mcp' package is installed."""
+def serve_stdio(
+    allow_exec: bool = False,
+    backend: str = "subprocess",
+    max_memory_mb: int | None = None,
+) -> None:
+    """Launch an MCP stdio server (read-only by default unless allow_exec=True)."""
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError as exc:
-        raise RuntimeError(
+        raise JaxForgeConfigError(
             "The optional 'mcp' package is required to start the MCP server. "
             "Install with: pip install 'jaxforge[mcp]'."
         ) from exc
 
+    updates: dict[str, Any] = {
+        "auto_approve": bool(allow_exec),
+        "execution_backend": backend,
+    }
+    if max_memory_mb is not None:
+        updates["max_memory_mb"] = max_memory_mb
+    jaxforge.config.set(updates)
+
     server = FastMCP("jaxforge")
     server.tool()(tool_validate_jax_code)
     server.tool()(tool_device_summary)
-    server.tool()(tool_run_sandboxed_jax)
+    if allow_exec:
+        server.tool()(tool_run_sandboxed_jax)
     server.run()
