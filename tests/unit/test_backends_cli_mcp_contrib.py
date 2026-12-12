@@ -65,10 +65,77 @@ class TestBackendsCliMcpContrib:
             )
         assert type(res).__name__ == "CustomMLP"
 
-        # Restricted unpickler blocks host callables such as os.system
+        # Restricted unpickler blocks host callables and dotted STACK_GLOBAL traversal
         malicious_bytes = b"cos\nsystem\n(S'id'\ntR."
         with pytest.raises(JaxForgeExecutionError, match="Blocked unpickling"):
             _safe_pickle_loads(malicious_bytes)
+
+        dotted_rce_bytes = b"\x80\x04\x8c\x0djax._src.path\x8c\x09os.getpid\x93)R."
+        with pytest.raises(JaxForgeExecutionError, match="Blocked dotted attribute"):
+            _safe_pickle_loads(dotted_rce_bytes)
+
+        types_fn_bytes = b"\x80\x04\x8c\x05types\x8c\x0cFunctionType\x93."
+        with pytest.raises(JaxForgeExecutionError, match="Blocked unpickling"):
+            _safe_pickle_loads(types_fn_bytes)
+
+        # JFW1 wire decoder rejects raw pickle bytes, object-dtype arrays, and non-build NNX exec
+        from jaxforge.sandbox.backends import _decode_wire_bytes, safe_repr
+
+        with pytest.raises(JaxForgeExecutionError, match="JFW1"):
+            _decode_wire_bytes(dotted_rce_bytes)
+        with pytest.raises(JaxForgeExecutionError, match="Object-dtype"):
+            _decode_wire_bytes(
+                b'JFW1:{"__jf_t__":"ndarray","dtype":"object","shape":[1],"b64":""}'
+            )
+        with pytest.raises(JaxForgeExecutionError, match="Refusing host NNX"):
+            _decode_wire_bytes(
+                b'JFW1:{"__jf_t__":"nnx_leaves","leaves":[]}',
+                code="def build_model(rngs): return 1\n",
+                intent="train",
+            )
+
+        # Self-contained runner blocks proxied escapes and isolates randomized result markers
+        bad_runner_code = (
+            "import jax\ndef build_model(rngs):\n"
+            "    jax.config.update('jax_enable_x64', True)\n    return 1\n"
+        )
+        bad_b64 = _encode_remote_payload(bad_runner_code, "build", "build_model", {"rngs": None})
+        bad_proc = __import__("subprocess").run(
+            [sys.executable, "-c", _build_self_contained_runner(bad_b64, out_file=None)],
+            capture_output=True,
+            text=True,
+        )
+        assert bad_proc.returncode != 0 and "blocked" in bad_proc.stderr
+
+        spoof_code = (
+            "def train_model(dataset=None, epochs=1, learning_rate=1e-3):\n"
+            "    print('__JAXFORGE_RESULT_B64__:fake')\n"
+            "    return ('real', {'loss': 0.2})\n"
+        )
+        spoof_marker = "__JAXFORGE_RESULT_nonce123__:"
+        spoof_b64 = _encode_remote_payload(spoof_code, "train", "train_model", {})
+        spoof_script = _build_self_contained_runner(
+            spoof_b64, out_file=None, result_marker=spoof_marker
+        )
+        spoof_proc = __import__("subprocess").run(
+            [sys.executable, "-c", spoof_script], capture_output=True, text=True, check=True
+        )
+        assert _decode_stdout_result(
+            spoof_proc.stdout, code=spoof_code, intent="train", marker=spoof_marker
+        ) == ("real", {"loss": 0.2})
+
+        # safe_repr bounds hanging and failing __repr__ implementations cleanly
+        class _HangRepr:
+            def __repr__(self) -> str:
+                while True:
+                    pass
+
+        class _BoomRepr:
+            def __repr__(self) -> str:
+                raise RuntimeError("boom")
+
+        assert "timed out" in safe_repr(_HangRepr(), timeout_seconds=0.05)
+        assert "repr failed" in safe_repr(_BoomRepr(), timeout_seconds=0.5)
 
         # NNX leaves envelope rehydrates cleanly on closure-heavy Flax versions (e.g. Python 3.10)
         nnx_mod = __import__("flax.nnx").nnx

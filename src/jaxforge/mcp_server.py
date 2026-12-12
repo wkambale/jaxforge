@@ -13,6 +13,7 @@ import jaxforge
 from jaxforge.codegen.validator import CodeValidator
 from jaxforge.contrib.sharding import device_summary
 from jaxforge.exceptions import JaxForgeError
+from jaxforge.sandbox.backends import safe_repr
 from jaxforge.sandbox.executor import SandboxExecutor
 
 MAX_MCP_TIMEOUT_SECONDS = 30.0
@@ -88,9 +89,7 @@ def tool_run_sandboxed_jax(
                 max_memory_mb=jaxforge.config.max_memory_mb,
                 docker_image=jaxforge.config.docker_image,
             )
-        rendered = repr(result)
-        if len(rendered) > MAX_MCP_RESULT_CHARS:
-            rendered = rendered[:MAX_MCP_RESULT_CHARS] + "... [truncated]"
+        rendered = safe_repr(result, timeout_seconds=2.0, max_chars=MAX_MCP_RESULT_CHARS)
         return {"ok": True, "result_repr": rendered}
     except (JaxForgeError, ValueError, TypeError) as exc:
         return {"ok": False, "error": str(exc)}

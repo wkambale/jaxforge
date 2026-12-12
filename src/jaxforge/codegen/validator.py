@@ -353,7 +353,15 @@ def _validate_class_def(cls_node: ast.ClassDef, code: str) -> None:
             code=code,
         )
     for sub in cls_node.body:
-        if isinstance(sub, (ast.FunctionDef, ast.Pass)):
+        if isinstance(sub, ast.FunctionDef):
+            if sub.name.startswith("__") and sub.name.endswith("__"):
+                if sub.name not in ALLOWED_DUNDER_ATTRIBUTES:
+                    raise JaxForgeValidationError(
+                        f"Class '{cls_node.name}' cannot define dunder method '{sub.name}'.",
+                        code=code,
+                    )
+            continue
+        if isinstance(sub, ast.Pass):
             continue
         if (
             isinstance(sub, ast.Expr)
