@@ -7,7 +7,8 @@ user's natural-language description.
 
 Rules:
 - Use Flax NNX (flax.nnx) unless the user asks for Equinox (equinox as eqx). Do not use flax.linen.
-- The generated code must define a top-level function named `build_model(rngs: nnx.Rngs)`.
+- Define a top-level function named `build_model(rngs: nnx.Rngs)` for Flax NNX, or
+  `build_model(key)` accepting a `jax.random.PRNGKey` when building an Equinox model.
 - Return an `nnx.Module` (or `eqx.Module`) instance.
 - Only import from: jax, jax.numpy (as jnp), flax, flax.nnx (as nnx), equinox (as eqx),
   numpy (as np), functools, math, typing, dataclasses.
@@ -19,7 +20,6 @@ Respond ONLY with a JSON object matching this schema:
     "intent": "build",
     "code": "<python code string>",
     "description": "<one paragraph plain English explanation>",
-    "parameters": {"<key>": "<value>"},
     "warnings": ["<optional warning strings>"]
 }
 """
@@ -32,7 +32,7 @@ When modifying an existing model, return either:
 2. The complete updated code in `"code"`.
 
 Rules:
-- Keep the entry function `build_model(rngs: nnx.Rngs)`.
+- Keep the entry function `build_model(rngs: nnx.Rngs)` (or `build_model(key)` for Equinox).
 - Only import from: jax, jax.numpy, flax, flax.nnx, equinox, optax, numpy,
   functools, math, typing, dataclasses.
 - Do not use os, sys, eval, exec, compile, open, or bare except clauses.

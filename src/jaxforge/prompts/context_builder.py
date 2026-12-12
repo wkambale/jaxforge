@@ -83,7 +83,15 @@ class ContextBuilder:
             sys_prompt = _SYSTEM_PROMPTS.get(intent, system_prompt.BUILD_SYSTEM_PROMPT)
 
         if framework == "equinox":
-            sys_prompt = f"{sys_prompt}\nPreferred framework: use equinox (import equinox as eqx)."
+            if intent == "build":
+                sys_prompt = (
+                    f"{sys_prompt}\nPreferred framework: use equinox (import equinox as eqx) "
+                    "and define build_model(key) accepting a jax.random.PRNGKey."
+                )
+            else:
+                sys_prompt = (
+                    f"{sys_prompt}\nPreferred framework: use equinox (import equinox as eqx)."
+                )
 
         messages: list[dict[str, Any]] = [
             {"role": "user", "parts": [sys_prompt], "system": True},
@@ -128,15 +136,23 @@ class ContextBuilder:
 
     @staticmethod
     def get_schema(intent: str, allow_diff: bool = False) -> dict[str, Any]:
-        """Return the expected JSON schema for the given intent."""
+        """Return the OpenAPI 3.0 / Gemini-compatible JSON schema for the given intent."""
         props: dict[str, Any] = {
             "intent": {"type": "string"},
             "code": {"type": "string"},
             "description": {"type": "string"},
             "warnings": {"type": "array", "items": {"type": "string"}},
-            "parameters": {"type": "object"},
-            "hyperparameters": {"type": "object"},
         }
+        if intent == "train":
+            props["hyperparameters"] = {
+                "type": "object",
+                "properties": {
+                    "optimizer": {"type": "string"},
+                    "loss": {"type": "string"},
+                    "learning_rate": {"type": "number"},
+                    "epochs": {"type": "integer"},
+                },
+            }
         if allow_diff:
             props["diff"] = {"type": "string"}
         required = ["intent", "description"] if allow_diff else ["intent", "code", "description"]

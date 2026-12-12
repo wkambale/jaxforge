@@ -225,3 +225,79 @@ class TestPreviewExploreExport:
             assert val == 42
 
         asyncio.run(_run())
+
+    def test_execute_plan_auto_args_for_flax_equinox_zero_arg_train_and_eval(self):
+        from jaxforge.mcp_server import tool_run_sandboxed_jax
+
+        agent = jf.JaxForge(jf.JaxForgeConfig(api_key="test-key", auto_approve=True))
+
+        # 1. Flax NNX build plan without explicit runtime_args (matches README/Quickstart)
+        flax_plan = GeneratedPlan(
+            intent="build",
+            code=(
+                "import flax.nnx as nnx\n"
+                "def build_model(rngs):\n"
+                "    return nnx.Linear(4, 2, rngs=rngs)\n"
+            ),
+            description="Flax MLP",
+            provider="google",
+            model_name="gemini-3.1-pro",
+        )
+        model = agent.execute_plan(flax_plan)
+        assert model is not None
+        assert agent._current_model is model
+
+        # 2. Train and evaluate plans auto-inject self._current_model
+        train_plan = GeneratedPlan(
+            intent="train",
+            code=(
+                "def train_model(model, dataset=None, epochs=5, learning_rate=1e-3):\n"
+                "    return (model, {'loss': 0.1, 'has_model': model is not None})\n"
+            ),
+            description="Train",
+            provider="google",
+            model_name="gemini-3.1-pro",
+        )
+        trained, metrics = agent.execute_plan(train_plan)
+        assert type(trained).__name__ == "Linear" and metrics["has_model"] is True
+        assert agent._current_model is trained
+
+        eval_plan = GeneratedPlan(
+            intent="evaluate",
+            code=(
+                "def evaluate_model(model, dataset=None):\n"
+                "    return {'accuracy': 1.0, 'has_model': model is not None}\n"
+            ),
+            description="Eval",
+            provider="google",
+            model_name="gemini-3.1-pro",
+        )
+        eval_out = agent.execute_plan(eval_plan)
+        assert eval_out["has_model"] is True
+
+        # 3. Equinox-style build_model(key) and zero-arg build_model() work in execute_plan & MCP
+        eqx_code = (
+            "import jax\n"
+            "def build_model(key):\n"
+            "    return tuple(int(x) for x in jax.random.uniform(key, (2,)).shape)\n"
+        )
+        eqx_plan = GeneratedPlan(
+            intent="build",
+            code=eqx_code,
+            description="Equinox-style key model",
+            provider="google",
+            model_name="gemini-3.1-pro",
+            framework="equinox",
+        )
+        assert agent.execute_plan(eqx_plan) == (2,)
+        mcp_eqx = tool_run_sandboxed_jax(eqx_code, intent="build")
+        assert mcp_eqx["ok"] is True and mcp_eqx["result_repr"] == "(2,)"
+
+        zero_plan = GeneratedPlan(
+            intent="build",
+            code="def build_model():\n    return 'zero-arg-ok'\n",
+            description="Zero-arg model",
+            provider="google",
+            model_name="gemini-3.1-pro",
+        )
+        assert agent.execute_plan(zero_plan) == "zero-arg-ok"

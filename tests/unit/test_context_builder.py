@@ -41,3 +41,22 @@ class TestContextBuilder:
         agent = JaxForge(config=JaxForgeConfig())
         with pytest.raises(JaxForgeValidationError, match="exceeds maximum allowed"):
             agent.build("a" * (MAX_PROMPT_CHARS + 10))
+
+    def test_get_schema_has_no_empty_object_nodes_for_gemini_openapi(self):
+        from jaxforge.codegen.validator import REQUIRED_FUNCTION_NAMES
+
+        def _check_schema(node: object) -> None:
+            if isinstance(node, dict):
+                if node.get("type") == "object":
+                    props = node.get("properties")
+                    assert isinstance(props, dict) and len(props) > 0
+                for val in node.values():
+                    _check_schema(val)
+            elif isinstance(node, list):
+                for item in node:
+                    _check_schema(item)
+
+        for intent in REQUIRED_FUNCTION_NAMES:
+            for allow_diff in (False, True):
+                schema = ContextBuilder.get_schema(intent, allow_diff=allow_diff)
+                _check_schema(schema)
