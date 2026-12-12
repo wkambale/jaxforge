@@ -400,3 +400,78 @@ class TestProvidersAndRouting:
                 JaxForgeConfig(model_name="ollama:m"), provider="ollama"
             ).generate([{"role": "user", "parts": ["hi"]}], {})
             assert res["code"] == "ok" and calls["n"] == 2
+
+        # 11. google-genai SDK path honors base_url & timeout via HttpOptions
+        from types import ModuleType
+
+        captured_client_kwargs: dict[str, object] = {}
+
+        class _FakeHttpOptions:
+            def __init__(self, **kw):
+                self.kw = kw
+
+        class _FakeGenaiClient:
+            def __init__(self, **kw):
+                captured_client_kwargs.update(kw)
+                self.models = SimpleNamespace(
+                    generate_content=lambda **_call_kw: SimpleNamespace(
+                        text='{"intent":"build","code":"1","description":"sdk"}',
+                        usage_metadata=SimpleNamespace(
+                            prompt_token_count=3, candidates_token_count=4
+                        ),
+                    )
+                )
+
+        fake_google = ModuleType("google")
+        fake_genai_mod = ModuleType("google.genai")
+        fake_genai_types = ModuleType("google.genai.types")
+        fake_genai_types.HttpOptions = _FakeHttpOptions  # type: ignore[attr-defined]
+        fake_genai_types.GenerateContentConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        fake_genai_mod.Client = _FakeGenaiClient  # type: ignore[attr-defined]
+        fake_genai_mod.types = fake_genai_types  # type: ignore[attr-defined]
+        fake_google.genai = fake_genai_mod  # type: ignore[attr-defined]
+
+        with patch.dict(
+            "sys.modules",
+            {
+                "google": fake_google,
+                "google.genai": fake_genai_mod,
+                "google.genai.types": fake_genai_types,
+            },
+        ):
+            sdk_cfg = JaxForgeConfig(
+                gemini_api_key="gem-sdk-key",
+                model_name="gemini-3.1-pro",
+                base_url="https://proxy.example.com",
+                timeout_seconds=45,
+            )
+            sdk_llm = GeminiLLM(sdk_cfg)
+            out_sdk = sdk_llm.generate([{"role": "user", "parts": ["hi"]}], {})
+            assert out_sdk["description"] == "sdk"
+            http_opts = captured_client_kwargs["http_options"]
+            assert isinstance(http_opts, _FakeHttpOptions)
+            assert http_opts.kw["base_url"] == "https://proxy.example.com"
+            assert http_opts.kw["timeout"] == 45000
+            assert sdk_llm.is_available() is True
+
+        # 12. Anthropic, LiteLLM, and Router is_available paths
+        with patch(
+            "urllib.request.urlopen",
+            return_value=_FakeHTTPResponse(
+                {"content": [{"type": "text", "text": '{"ok": true}'}], "usage": {}}
+            ),
+        ):
+            ant_llm = AnthropicLLM(JaxForgeConfig(api_key="ant-k", model_name="claude-3-5-sonnet"))
+            assert ant_llm.is_available() is True
+            assert RouterLLM(primary=ant_llm).is_available() is True
+
+        ok_litellm = MagicMock(
+            completion=MagicMock(
+                return_value=SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+                    usage=None,
+                )
+            )
+        )
+        with patch.dict("sys.modules", {"litellm": ok_litellm}):
+            assert LiteLLMBackend(JaxForgeConfig(provider="litellm", model_name="m")).is_available()

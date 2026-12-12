@@ -427,8 +427,16 @@ class TestPreviewExploreExport:
         exp_agent._current_model = "base"
         exp = exp_agent.explore("Train", dataset=(np.ones((2, 2)), np.zeros((2,))), candidates=2)
         assert exp.best_candidate.model == "np_model"
+        assert exp.best_model == "np_model"
         assert exp.best_candidate.score == pytest.approx(0.91, rel=1e-5)
         assert len(exp_agent._tracker.records) == 1  # type: ignore[attr-defined]
+
+        # DatasetProfile none/list/scalar branches
+        assert DatasetProfile.from_dataset(None).to_prompt_text() == ""
+        list_prof = DatasetProfile.from_dataset([1, 2, 3])
+        assert list_prof.summary["value"]["shape"] == [3]
+        scalar_prof = DatasetProfile.from_dataset(42)
+        assert scalar_prof.summary["value"]["type"] == "int"
 
         with pytest.raises(ValueError, match="integer"):
             exp_agent.explore("Train", dataset=None, candidates=True)

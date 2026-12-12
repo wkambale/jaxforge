@@ -50,6 +50,27 @@ class TestAgentAndNamespaceCoverage:
             safe_import("jax.numpy", fromlist=("__globals__",))
 
         # Orbax confined checkpointer & CheckpointManager & blocked internals
+        if not ns_mod._orbax_available:
+            class _FakeCkpt:
+                def save(self, directory, *_a, **_kw):
+                    return directory
+
+                def restore(self, directory, *_a, **_kw):
+                    return directory
+
+            fake_ocp = types.ModuleType("orbax.checkpoint")
+            fake_ocp.StandardCheckpointer = _FakeCkpt  # type: ignore[attr-defined]
+            fake_ocp.Checkpointer = _FakeCkpt  # type: ignore[attr-defined]
+            fake_ocp.PyTreeCheckpointer = _FakeCkpt  # type: ignore[attr-defined]
+            fake_ocp.AsyncCheckpointer = _FakeCkpt  # type: ignore[attr-defined]
+            fake_ocp.CheckpointManager = lambda directory, *_a, **_kw: directory  # type: ignore[attr-defined]
+            fake_ocp.test_utils = types.ModuleType("orbax.checkpoint.test_utils")  # type: ignore[attr-defined]
+            fake_orbax = types.ModuleType("orbax")
+            fake_orbax.checkpoint = fake_ocp  # type: ignore[attr-defined]
+            monkeypatch.setattr(ns_mod, "_orbax_available", True)
+            monkeypatch.setattr(ns_mod, "orbax", fake_orbax, raising=False)
+            monkeypatch.setattr(ns_mod, "ocp", fake_ocp, raising=False)
+
         save_ns = ns_mod.get_execution_namespace(intent="save", allowed_dirs=(tmp_path,))
         assert "ocp" in save_ns
         with pytest.raises(AttributeError, match="blocked"):
