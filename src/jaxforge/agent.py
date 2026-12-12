@@ -9,8 +9,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-import flax.nnx as nnx
-
 from jaxforge.codegen.diff import build_unified_diff
 from jaxforge.codegen.fixer import CodeFixer
 from jaxforge.codegen.parser import CodeParser
@@ -211,7 +209,14 @@ class JaxForge:
                 code=plan.code,
             )
 
-        attempt_args = _snapshot_runtime_args(runtime_args)
+        effective_args: dict[str, Any] = dict(runtime_args) if runtime_args is not None else {}
+        if (
+            plan.intent in ("train", "evaluate", "save")
+            and "model" not in effective_args
+            and self._current_model is not None
+        ):
+            effective_args["model"] = self._current_model
+        attempt_args = _snapshot_runtime_args(effective_args)
         result = self._executor.run(
             plan.code,
             plan.intent,
@@ -402,7 +407,7 @@ class JaxForge:
         result = self._generate_and_execute(
             prompt,
             intent="build",
-            runtime_args={"rngs": nnx.Rngs(0)},
+            runtime_args=None,
             dry_run=dry_run,
             approve=approve,
         )
@@ -422,7 +427,7 @@ class JaxForge:
         result = self._generate_and_execute(
             prompt,
             intent="build",
-            runtime_args={"rngs": nnx.Rngs(0)},
+            runtime_args=None,
             dry_run=dry_run,
             approve=approve,
             diff_mode=use_diff,

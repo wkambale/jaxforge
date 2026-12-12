@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 from typing import Any
+
+import flax.nnx as nnx
+import jax
 
 from jaxforge.codegen.validator import CodeValidator
 from jaxforge.exceptions import JaxForgeExecutionError
@@ -44,6 +48,55 @@ __all__ = [
 ]
 
 
+def resolve_build_call_args(
+    code: str, provided_args: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Resolve build_model runtime arguments matching Flax (rngs), Equinox (key), or 0-arg defs."""
+    resolved: dict[str, Any] = dict(provided_args) if provided_args else {}
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return resolved
+
+    fn_node = next(
+        (
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "build_model"
+        ),
+        None,
+    )
+    if fn_node is None:
+        return resolved
+
+    param_names = [
+        a.arg
+        for a in fn_node.args.posonlyargs + fn_node.args.args + fn_node.args.kwonlyargs
+    ]
+    has_varkw = fn_node.args.kwarg is not None
+
+    if not param_names and not has_varkw:
+        return {}
+
+    if "rngs" in param_names:
+        if "rngs" not in resolved:
+            resolved["rngs"] = nnx.Rngs(0)
+        if not has_varkw and "key" not in param_names:
+            resolved.pop("key", None)
+    elif "key" in param_names:
+        if "key" not in resolved:
+            resolved["key"] = jax.random.PRNGKey(0)
+        if not has_varkw and "rngs" not in param_names:
+            resolved.pop("rngs", None)
+    elif not has_varkw:
+        # Preserve caller args that match declared params; drop mismatched default rngs/key.
+        for auto_key in ("rngs", "key"):
+            if auto_key not in param_names:
+                resolved.pop(auto_key, None)
+
+    return resolved
+
+
 class SandboxExecutor:
     """Validates code via AST rules and delegates execution to a sandbox backend."""
 
@@ -66,7 +119,10 @@ class SandboxExecutor:
         fn_name = INTENT_FUNCTION_MAP.get(intent, "")
         if not fn_name:
             raise JaxForgeExecutionError(f"Unknown intent: {intent}")
-        call_args = {**INTENT_DEFAULT_ARGS.get(intent, {}), **(args or {})}
+        if intent == "build":
+            call_args = resolve_build_call_args(code, args)
+        else:
+            call_args = {**INTENT_DEFAULT_ARGS.get(intent, {}), **(args or {})}
         backend = self._backend or (
             ThreadSandboxBackend()
             if backend_name == "thread"

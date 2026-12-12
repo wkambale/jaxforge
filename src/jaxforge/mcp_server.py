@@ -7,8 +7,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import flax.nnx as nnx
-
 import jaxforge
 from jaxforge.codegen.validator import CodeValidator
 from jaxforge.contrib.sharding import device_summary
@@ -72,9 +70,7 @@ def tool_run_sandboxed_jax(
         }
 
     default_args: dict[str, Any] = {}
-    if intent == "build":
-        default_args = {"rngs": nnx.Rngs(0)}
-    elif intent in ("analyze_data", "preprocess_data", "evaluate"):
+    if intent in ("analyze_data", "preprocess_data", "evaluate"):
         default_args = {"dataset": None}
 
     try:
