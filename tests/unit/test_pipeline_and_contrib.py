@@ -68,6 +68,8 @@ class TestPipelineAndContrib:
 
         builder = ModelBuilder(mock_agent)
         assert builder.run("build", refinements=("add dropout",)) == "m1"
+        with pytest.raises(ValueError, match="dry_run=True"):
+            builder.run("build", refinements=("add dropout",), dry_run=True)
 
         trainer = ModelTrainer(mock_agent)
         model, metrics = trainer.run("train")
@@ -94,6 +96,11 @@ class TestPipelineAndContrib:
         }
         with pytest.raises(TypeError):
             count_parameters("not a module")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            count_parameters(lambda x: x)
+        assert count_parameters({"w": jnp.ones((3, 3))}) == 9
+        with pytest.raises(TypeError):
+            summarize_module("not a module")  # type: ignore[arg-type]
 
     def test_contrib_optax_helpers(self):
         assert available_optimizers() == ("adam", "adamw", "rmsprop", "sgd")

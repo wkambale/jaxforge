@@ -114,6 +114,11 @@ class JaxForge:
         self._last_response: dict[str, Any] | None = None
         self._current_model: Any = None
 
+    @property
+    def tracker(self) -> MetricsTracker:
+        """Return the active MetricsTracker instance for this session."""
+        return self._tracker
+
     def _get_llm(self) -> RouterLLM:
         with self._lock:
             self.config.validate()
@@ -175,6 +180,9 @@ class JaxForge:
                     description=str(response.get("description", "")),
                     intent=intent,
                 )
+            hparams = response.get("hyperparameters")
+            if isinstance(hparams, dict) and hparams:
+                self._tracker.log_params(hparams)
 
     def preview(
         self,
@@ -974,6 +982,7 @@ class JaxForge:
         self,
         output_dir: str | Path,
         package_name: str = "generated_model",
+        overwrite: bool = False,
     ) -> Path:
         """Export the last built, training, and evaluation code as a standalone Python package."""
         with self._lock:
@@ -995,6 +1004,7 @@ class JaxForge:
                 package_name=package_name,
                 description=desc,
                 framework=self.config.framework,
+                overwrite=overwrite,
             )
 
     def usage_summary(self) -> dict[str, Any]:
@@ -1045,6 +1055,8 @@ class JaxForge:
             self._last_response = None
             self._llm = None
             self._llm_cache_key = None
+            if isinstance(self._tracker, InMemoryTracker):
+                self._tracker.reset()
             self._log("Session reset. Memory and cached LLM client cleared.")
 
 

@@ -41,7 +41,7 @@ INTENT_ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
     "build": _CORE_ML_IMPORTS,
     "train": _CORE_ML_IMPORTS,
     "evaluate": _CORE_ML_IMPORTS,
-    "save": _CORE_ML_IMPORTS | {"orbax"},
+    "save": _CORE_ML_IMPORTS | {"orbax", "safetensors"},
     "load": _CORE_ML_IMPORTS | {"orbax", "safetensors"},
     "load_data": _CORE_ML_IMPORTS,
     "preprocess_data": _CORE_ML_IMPORTS,

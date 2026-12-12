@@ -3,9 +3,10 @@
 import warnings
 
 from jaxforge import (
-    JaxForge as JaxGemini,
-)
-from jaxforge import (
+    DatasetProfile,
+    ExperimentCandidate,
+    ExperimentResult,
+    GeneratedPlan,
     JaxForgeApprovalError,
     __author__,
     __license__,
@@ -30,6 +31,9 @@ from jaxforge import (
     train,
     usage_summary,
     visualize_data,
+)
+from jaxforge import (
+    JaxForge as JaxGemini,
 )
 from jaxforge import (
     JaxForgeApprovalError as JaxGeminiApprovalError,
@@ -67,6 +71,10 @@ warnings.warn(
 )
 
 __all__ = [
+    "DatasetProfile",
+    "ExperimentCandidate",
+    "ExperimentResult",
+    "GeneratedPlan",
     "JaxForgeApprovalError",
     "JaxGemini",
     "JaxGeminiApprovalError",

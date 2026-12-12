@@ -9,7 +9,7 @@ from typing import Any
 import flax.nnx as nnx
 import jax
 
-from jaxforge.codegen.validator import CodeValidator
+from jaxforge.codegen.validator import REQUIRED_FUNCTION_NAMES, CodeValidator
 from jaxforge.exceptions import JaxForgeExecutionError
 from jaxforge.sandbox.backends import (
     ExecutionBackend,
@@ -19,17 +19,7 @@ from jaxforge.sandbox.backends import (
     create_backend,
 )
 
-INTENT_FUNCTION_MAP: dict[str, str] = {
-    "build": "build_model",
-    "train": "train_model",
-    "evaluate": "evaluate_model",
-    "save": "save_model",
-    "load": "load_model",
-    "load_data": "load_data",
-    "preprocess_data": "preprocess_data",
-    "analyze_data": "analyze_data",
-    "visualize_data": "visualize_data",
-}
+INTENT_FUNCTION_MAP: dict[str, str] = dict(REQUIRED_FUNCTION_NAMES)
 
 INTENT_DEFAULT_ARGS: dict[str, dict[str, Any]] = {
     "build": {},

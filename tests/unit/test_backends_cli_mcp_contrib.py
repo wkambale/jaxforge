@@ -357,9 +357,11 @@ class TestBackendsCliMcpContrib:
         jsonl_path = tmp_path / "metrics.jsonl"
         jl = create_tracker("jsonl", jsonl_path)
         assert isinstance(jl, JsonlTracker)
-        jl.log_metrics({"acc": 0.9}, step=1)
+        jl.log_metrics({"acc": 0.9, "nan_val": float("nan")}, step=1)
         lines = jsonl_path.read_text(encoding="utf-8").splitlines()
-        assert json.loads(lines[0])["data"]["acc"] == 0.9
+        parsed_line = json.loads(lines[0])
+        assert parsed_line["data"]["acc"] == 0.9
+        assert parsed_line["data"]["nan_val"] == "nan"
 
     def test_cli_and_mcp_tools(self, tmp_path, capsys):
         assert cli_main(["info"]) == 0
@@ -555,6 +557,25 @@ class TestBackendsCliMcpContrib:
         toml_src = (pkg_root / "pyproject.toml").read_text(encoding="utf-8")
         assert "\n[tool.evil]" not in toml_src
         assert "equinox>=0.11.0" in toml_src
+        assert (pkg_root / "README.md").is_file()
+
+        # Overwrite guard blocks clobbering an existing exported project unless overwrite=True
+        with pytest.raises(FileExistsError):
+            export_project(
+                pkg_root,
+                model_code="def build_model(rngs):\n    return nnx.Linear(2, 2, rngs=rngs)\n",
+                package_name="safe_pkg",
+            )
+        reexported = export_project(
+            pkg_root,
+            model_code="def build_model(rngs):\n    return nnx.Linear(2, 2, rngs=rngs)\n",
+            train_code="import grain\ndef train_model(model, dataset):\n    return model, {}\n",
+            package_name="safe_pkg",
+            overwrite=True,
+        )
+        model_py_txt = (reexported / "src" / "safe_pkg" / "model.py").read_text(encoding="utf-8")
+        assert "import flax.nnx as nnx" in model_py_txt
+        assert "grain>=0.2.0" in (reexported / "pyproject.toml").read_text(encoding="utf-8")
 
     def test_jax_gemini_compatibility_shim(self):
         import jaxforge as jf
@@ -591,6 +612,8 @@ class TestBackendsCliMcpContrib:
             assert jax_gemini.JaxGeminiApprovalError is JaxGeminiApprovalError
             assert JaxGeminiApprovalError is jf.JaxForgeApprovalError
             assert jax_gemini.execute_plan is jf.execute_plan
+            assert jax_gemini.GeneratedPlan is jf.GeneratedPlan
+            assert jax_gemini.DatasetProfile is jf.DatasetProfile
             assert ModelBuilder is SubModelBuilder
             assert all(
                 obj is not None
