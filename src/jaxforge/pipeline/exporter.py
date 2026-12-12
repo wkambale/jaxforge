@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from jaxforge.agent import JaxForge
+from jaxforge.agent import ApprovalCallback, JaxForge
 
 
 class ModelExporter:
@@ -11,10 +11,21 @@ class ModelExporter:
     def __init__(self, agent: JaxForge | None = None):
         self._agent = agent or JaxForge()
 
-    def export(self, name: str) -> str:
+    def export(
+        self,
+        name: str,
+        dry_run: bool = False,
+        approve: ApprovalCallback | None = None,
+    ) -> Any:
         """Save the active model checkpoint under ``name`` inside checkpoint_dir."""
-        return str(self._agent.save(name))
+        result = self._agent.save(name, dry_run=dry_run, approve=approve)
+        return result if dry_run else str(result)
 
-    def restore(self, name: str) -> Any:
+    def restore(
+        self,
+        name: str,
+        dry_run: bool = False,
+        approve: ApprovalCallback | None = None,
+    ) -> Any:
         """Load a model checkpoint from ``name`` inside checkpoint_dir."""
-        return self._agent.load(name)
+        return self._agent.load(name, dry_run=dry_run, approve=approve)
