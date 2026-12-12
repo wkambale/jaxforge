@@ -24,7 +24,6 @@ from jaxforge.codegen.validator import (
     BANNED_MODULE_PREFIXES,
     BANNED_NUMPY_ATTRIBUTES,
     INTENT_ALLOWED_IMPORTS,
-    WHITELIST_IMPORTS,
     CodeValidator,
 )
 from jaxforge.exceptions import JaxForgeConfigError, JaxForgeExecutionError
@@ -145,7 +144,9 @@ def _encode_remote_payload(
     fn_name: str,
     call_args: dict[str, Any],
 ) -> str:
-    allowed = sorted(INTENT_ALLOWED_IMPORTS.get(intent, WHITELIST_IMPORTS))
+    if intent not in INTENT_ALLOWED_IMPORTS:
+        raise JaxForgeExecutionError(f"Unknown sandbox intent: '{intent}'", code=code)
+    allowed = sorted(INTENT_ALLOWED_IMPORTS[intent])
     try:
         raw = pickle.dumps(
             {
@@ -354,7 +355,10 @@ class SubprocessSandboxBackend(ExecutionBackend):
         max_memory_mb: int | None = None,
     ) -> Any:
         CodeValidator.validate(code, intent)
-        resolved_dirs = [str(Path(d).resolve()) for d in (allowed_dirs or (Path.cwd(),))]
+        resolved_dirs = [
+            str(Path(d).resolve())
+            for d in (allowed_dirs if allowed_dirs is not None else (Path.cwd(),))
+        ]
         runner = (
             "import pickle, resource, sys, types\n"
             "from pathlib import Path\n"

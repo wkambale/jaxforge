@@ -83,11 +83,25 @@ except ImportError:
     _safetensors_available = False
 
 _BLOCKED_NUMPY_ATTRS: frozenset[str] = BANNED_NUMPY_ATTRIBUTES
+_READ_ONLY_INTENTS: frozenset[str] = frozenset({"build", "evaluate", "load", "analyze_data"})
+_NUMPY_WRITE_ATTRS: frozenset[str] = frozenset({"save", "savez", "savez_compressed", "savetxt"})
 _BLOCKED_PYPLOT_ATTRS: frozenset[str] = frozenset(
     {"switch_backend", "rc_file", "rc_file_defaults", "matplotlib_fname"}
 )
 _BLOCKED_MATPLOTLIB_ATTRS: frozenset[str] = frozenset(
-    {"use", "rc_file", "rc_file_defaults", "matplotlib_fname", "backends", "backend_bases"}
+    {
+        "use",
+        "rc_file",
+        "rc_file_defaults",
+        "matplotlib_fname",
+        "backends",
+        "backend_bases",
+        "figure",
+        "image",
+        "style",
+        "font_manager",
+        "rcsetup",
+    }
 )
 _GLOBAL_BLOCKED_MODULE_ATTRS: frozenset[str] = frozenset(
     {
@@ -108,6 +122,75 @@ _GLOBAL_BLOCKED_MODULE_ATTRS: frozenset[str] = frozenset(
         "multiprocessing",
     }
 )
+_BLOCKED_VALUE_MODULE_PREFIXES: tuple[str, ...] = (
+    "os",
+    "posix",
+    "nt",
+    "sys",
+    "io",
+    "subprocess",
+    "pathlib",
+    "etils.epath",
+    "shutil",
+    "importlib",
+    "pickle",
+    "marshal",
+    "ctypes",
+    "socket",
+    "urllib",
+    "http",
+    "tempfile",
+    "glob",
+    "multiprocessing",
+    "signal",
+    "webbrowser",
+    "ftplib",
+    "smtplib",
+    "ssl",
+    "sqlite3",
+    "dbm",
+    "shelve",
+    "zipfile",
+    "tarfile",
+    "gzip",
+    "bz2",
+    "lzma",
+)
+_BLOCKED_BUILTIN_OBJECTS: tuple[Any, ...] = tuple(
+    getattr(builtins, n)
+    for n in (
+        "open",
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "input",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "dir",
+        "type",
+        "memoryview",
+        "breakpoint",
+    )
+    if hasattr(builtins, n)
+)
+
+
+def _is_blocked_reexport_value(attr: Any) -> bool:
+    """Return True if a non-module attribute originates from a host-dangerous module/builtin."""
+    if any(attr is forbidden for forbidden in _BLOCKED_BUILTIN_OBJECTS):
+        return True
+    mod_name = getattr(attr, "__module__", None)
+    if isinstance(mod_name, str) and mod_name:
+        return any(
+            mod_name == prefix or mod_name.startswith(f"{prefix}.")
+            for prefix in _BLOCKED_VALUE_MODULE_PREFIXES
+        )
+    return False
 
 _ProxyEntry = tuple[
     ModuleType,
@@ -161,7 +244,8 @@ class _SafeModuleProxy(ModuleType):
 
     def __getattr__(self, name: str) -> Any:
         if (
-            name in _PROXY_SELF_GUARD
+            name.startswith("_")
+            or name in _PROXY_SELF_GUARD
             or name in _GLOBAL_BLOCKED_MODULE_ATTRS
             or name in BANNED_ATTRIBUTES
         ):
@@ -191,6 +275,8 @@ class _SafeModuleProxy(ModuleType):
                 allowed_imports=allowed_imports,
                 safe_modules=safe_modules,
             )
+        if _is_blocked_reexport_value(attr):
+            raise AttributeError(f"Attribute '{name}' is blocked in sandbox.")
         return attr
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -248,6 +334,7 @@ def _create_safe_numpy(
     allowed_dirs: tuple[Path, ...],
     allowed_imports: frozenset[str],
     safe_modules: dict[str, ModuleType],
+    intent: str = "build",
 ) -> ModuleType:
     def _safe_load(
         file: Any, *args: Any, allow_pickle: bool = False, **kwargs: Any
@@ -263,15 +350,23 @@ def _create_safe_numpy(
         "load": _safe_load,
         "loadtxt": _wrap_path_io(np.loadtxt, allowed_dirs),
         "genfromtxt": _wrap_path_io(np.genfromtxt, allowed_dirs),
-        "save": _wrap_path_io(np.save, allowed_dirs),
-        "savez": _wrap_path_io(np.savez, allowed_dirs),
-        "savez_compressed": _wrap_path_io(np.savez_compressed, allowed_dirs),
-        "savetxt": _wrap_path_io(np.savetxt, allowed_dirs),
     }
+    blocked = set(_BLOCKED_NUMPY_ATTRS)
+    if intent in _READ_ONLY_INTENTS:
+        blocked.update(_NUMPY_WRITE_ATTRS)
+    else:
+        overrides.update(
+            {
+                "save": _wrap_path_io(np.save, allowed_dirs),
+                "savez": _wrap_path_io(np.savez, allowed_dirs),
+                "savez_compressed": _wrap_path_io(np.savez_compressed, allowed_dirs),
+                "savetxt": _wrap_path_io(np.savetxt, allowed_dirs),
+            }
+        )
     return _SafeModuleProxy(
         np,
         overrides=overrides,
-        blocked=_BLOCKED_NUMPY_ATTRS,
+        blocked=frozenset(blocked),
         allowed_imports=allowed_imports,
         safe_modules=safe_modules,
     )
@@ -299,6 +394,19 @@ def _create_safe_pyplot(
             _confine_figure(res[0], allowed_dirs)
         return res
 
+    def _safe_gcf(*args: Any, **kwargs: Any) -> Any:
+        return _confine_figure(plt.gcf(*args, **kwargs), allowed_dirs)
+
+    def _safe_axes_getter(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            ax = fn(*args, **kwargs)
+            fig = getattr(ax, "figure", None)
+            if fig is not None:
+                _confine_figure(fig, allowed_dirs)
+            return ax
+
+        return _wrapped
+
     overrides: dict[str, Any] = {
         "savefig": _wrap_path_io(plt.savefig, allowed_dirs, ("fname",)),
         "imread": _wrap_path_io(plt.imread, allowed_dirs, ("fname",)),
@@ -306,6 +414,12 @@ def _create_safe_pyplot(
         "figure": _safe_figure,
         "subplots": _safe_subplots,
     }
+    if hasattr(plt, "gcf"):
+        overrides["gcf"] = _safe_gcf
+    for ax_fn_name in ("gca", "subplot"):
+        ax_fn = getattr(plt, ax_fn_name, None)
+        if callable(ax_fn):
+            overrides[ax_fn_name] = _safe_axes_getter(ax_fn)
     return _SafeModuleProxy(
         plt,
         overrides=overrides,
@@ -319,6 +433,7 @@ def _create_safe_orbax_checkpoint(
     allowed_dirs: tuple[Path, ...],
     allowed_imports: frozenset[str],
     safe_modules: dict[str, ModuleType],
+    intent: str = "save",
 ) -> ModuleType:
     checkpointers: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
@@ -328,6 +443,8 @@ def _create_safe_orbax_checkpoint(
                 checkpointers[self] = cls(*args, **kwargs)
 
             def save(self, directory: Any, *args: Any, **kwargs: Any) -> Any:
+                if intent == "load":
+                    raise PermissionError("Checkpoint save() is blocked during load intent.")
                 safe_dir = _resolve_confined_path(directory, allowed_dirs)
                 return checkpointers[self].save(safe_dir, *args, **kwargs)
 
@@ -356,7 +473,17 @@ def _create_safe_orbax_checkpoint(
     return _SafeModuleProxy(
         ocp,
         overrides=overrides,
-        blocked=frozenset({"test_utils"}),
+        blocked=frozenset(
+            {
+                "test_utils",
+                "checkpointers",
+                "checkpoint_manager",
+                "handlers",
+                "path",
+                "utils",
+                "v1",
+            }
+        ),
         allowed_imports=allowed_imports,
         safe_modules=safe_modules,
     )
@@ -519,6 +646,7 @@ def _make_safe_import(
         for sym in fromlist or ():
             if (
                 sym == "*"
+                or sym.startswith("_")
                 or is_banned_module_path(f"{name}.{sym}")
                 or sym in BANNED_ATTRIBUTES
                 or sym in _GLOBAL_BLOCKED_MODULE_ATTRS
@@ -617,19 +745,22 @@ def get_execution_namespace(
     allowed_dirs: tuple[Path | str, ...] | None = None,
 ) -> dict[str, Any]:
     """Return a fresh, isolated sandbox namespace scoped to intent and allowed directories."""
-    resolved_dirs = (
-        tuple(Path(d).resolve() for d in allowed_dirs)
-        if allowed_dirs
-        else (Path.cwd().resolve(),)
-    )
-    allowed_imports = INTENT_ALLOWED_IMPORTS.get(intent, WHITELIST_IMPORTS)
+    if intent not in INTENT_ALLOWED_IMPORTS:
+        raise ValueError(f"Unknown sandbox intent: '{intent}'")
+    if allowed_dirs is not None:
+        resolved_dirs = tuple(Path(d).resolve() for d in allowed_dirs)
+    elif intent in ("build", "evaluate"):
+        resolved_dirs = ()
+    else:
+        resolved_dirs = (Path.cwd().resolve(),)
+    allowed_imports = INTENT_ALLOWED_IMPORTS[intent]
     safe_modules: dict[str, ModuleType] = {}
 
     safe_jnp = _SafeModuleProxy(jnp, allowed_imports=allowed_imports, safe_modules=safe_modules)
     safe_jax = _SafeModuleProxy(
         jax,
         overrides={"numpy": safe_jnp},
-        blocked=frozenset({"profiler"}),
+        blocked=frozenset({"profiler", "distributed", "config"}),
         allowed_imports=allowed_imports,
         safe_modules=safe_modules,
     )
@@ -641,7 +772,7 @@ def get_execution_namespace(
         safe_modules=safe_modules,
     )
     safe_optax = _SafeModuleProxy(optax, allowed_imports=allowed_imports, safe_modules=safe_modules)
-    safe_np = _create_safe_numpy(resolved_dirs, allowed_imports, safe_modules)
+    safe_np = _create_safe_numpy(resolved_dirs, allowed_imports, safe_modules, intent=intent)
 
     safe_modules.update(
         {
@@ -676,7 +807,9 @@ def get_execution_namespace(
         namespace["grain"] = safe_grain
 
     if _orbax_available and orbax is not None and "orbax" in allowed_imports:
-        safe_ocp = _create_safe_orbax_checkpoint(resolved_dirs, allowed_imports, safe_modules)
+        safe_ocp = _create_safe_orbax_checkpoint(
+            resolved_dirs, allowed_imports, safe_modules, intent=intent
+        )
         safe_orbax = _SafeModuleProxy(
             orbax,
             overrides={"checkpoint": safe_ocp},

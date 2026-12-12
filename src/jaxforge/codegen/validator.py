@@ -52,13 +52,17 @@ INTENT_ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
 BANNED_NUMPY_ATTRIBUTES: frozenset[str] = frozenset(
     {
         "fromfile",
+        "fromregex",
         "memmap",
         "DataSource",
+        "dump",
+        "tofile",
         "ctypeslib",
         "f2py",
         "distutils",
         "testing",
         "lib",
+        "rec",
     }
 )
 
@@ -70,14 +74,29 @@ BANNED_MODULE_PREFIXES: frozenset[str] = frozenset(
         "numpy.testing",
         "numpy.lib",
         "numpy.compat",
+        "numpy.rec",
+        "numpy.ma.mrecords",
         "jax.profiler",
+        "jax.distributed",
+        "jax.config",
         "jax.experimental.compilation_cache",
         "flax.io",
         "flax.training.checkpoints",
         "orbax.checkpoint.test_utils",
+        "orbax.checkpoint.checkpointers",
+        "orbax.checkpoint.checkpoint_manager",
+        "orbax.checkpoint.handlers",
+        "orbax.checkpoint.path",
+        "orbax.checkpoint.utils",
+        "orbax.checkpoint.v1",
         "matplotlib._api",
         "matplotlib.backend_bases",
         "matplotlib.backends",
+        "matplotlib.figure",
+        "matplotlib.image",
+        "matplotlib.style",
+        "matplotlib.font_manager",
+        "matplotlib.rcsetup",
         "safetensors._safetensors_rust",
         "safetensors.torch",
         "safetensors.tensorflow",
@@ -87,8 +106,15 @@ BANNED_MODULE_PREFIXES: frozenset[str] = frozenset(
 )
 
 
+def has_private_module_segment(module_path: str) -> bool:
+    """Return True if any dotted segment in module_path starts with an underscore."""
+    return any(part.startswith("_") for part in module_path.split(".") if part)
+
+
 def is_banned_module_path(module_path: str) -> bool:
     """Return True if a dotted module path or any parent matches BANNED_MODULE_PREFIXES."""
+    if has_private_module_segment(module_path):
+        return True
     return any(
         module_path == prefix or module_path.startswith(f"{prefix}.")
         for prefix in BANNED_MODULE_PREFIXES
@@ -294,6 +320,26 @@ def _validate_function_def(fn_node: ast.FunctionDef, code: str) -> None:
                 f"Function '{fn_node.name}' default arguments cannot contain function calls.",
                 code=code,
             )
+    all_args = (
+        list(fn_node.args.posonlyargs)
+        + list(fn_node.args.args)
+        + list(fn_node.args.kwonlyargs)
+    )
+    if fn_node.args.vararg is not None:
+        all_args.append(fn_node.args.vararg)
+    if fn_node.args.kwarg is not None:
+        all_args.append(fn_node.args.kwarg)
+    for arg in all_args:
+        if arg.annotation is not None and _contains_call(arg.annotation):
+            raise JaxForgeValidationError(
+                f"Function '{fn_node.name}' annotations cannot contain function calls.",
+                code=code,
+            )
+    if fn_node.returns is not None and _contains_call(fn_node.returns):
+        raise JaxForgeValidationError(
+            f"Function '{fn_node.name}' return annotation cannot contain function calls.",
+            code=code,
+        )
 
 
 def _validate_class_def(cls_node: ast.ClassDef, code: str) -> None:
@@ -317,7 +363,11 @@ def _validate_class_def(cls_node: ast.ClassDef, code: str) -> None:
             continue
         if isinstance(sub, ast.Assign) and _is_safe_field_spec(sub.value):
             continue
-        if isinstance(sub, ast.AnnAssign) and _is_safe_field_spec(sub.value):
+        if (
+            isinstance(sub, ast.AnnAssign)
+            and not _contains_call(sub.annotation)
+            and _is_safe_field_spec(sub.value)
+        ):
             continue
         raise JaxForgeValidationError(
             f"Class '{cls_node.name}' body contains disallowed definition-time statement "
@@ -335,7 +385,11 @@ def _validate_top_level_statement(stmt: ast.stmt, code: str) -> None:
         return
     if isinstance(stmt, ast.Assign) and not _contains_call(stmt.value):
         return
-    if isinstance(stmt, ast.AnnAssign) and (stmt.value is None or not _contains_call(stmt.value)):
+    if (
+        isinstance(stmt, ast.AnnAssign)
+        and not _contains_call(stmt.annotation)
+        and (stmt.value is None or not _contains_call(stmt.value))
+    ):
         return
     raise JaxForgeValidationError(
         f"Top-level statement '{type(stmt).__name__}' is not allowed outside functions/classes.",
@@ -432,6 +486,7 @@ class CodeValidator:
                     imported = alias.name
                     if (
                         imported == "*"
+                        or imported.startswith("_")
                         or is_banned_module_path(f"{node.module}.{imported}")
                         or imported in BANNED_ATTRIBUTES
                         or imported in BANNED_NAMES
@@ -501,6 +556,19 @@ class CodeValidator:
                     raise JaxForgeValidationError(
                         f"Access to attribute '{node.attr}' is not allowed.", code=code
                     )
+
+            match_class_cls = getattr(ast, "MatchClass", None)
+            if match_class_cls is not None and isinstance(node, match_class_cls):
+                for attr_name in node.kwd_attrs:
+                    if (
+                        attr_name.startswith("_")
+                        or attr_name in BANNED_ATTRIBUTES
+                        or attr_name in BANNED_NUMPY_ATTRIBUTES
+                    ):
+                        raise JaxForgeValidationError(
+                            f"Match pattern attribute '{attr_name}' is not allowed.",
+                            code=code,
+                        )
 
         defined_functions = {
             node.name for node in tree.body if isinstance(node, ast.FunctionDef)

@@ -354,3 +354,73 @@ class TestSandboxExecutor:
         ):
             ns_load = ns_mod.get_execution_namespace(intent="load", allowed_dirs=(tmp_path,))
             assert "eqx" in ns_load and "grain" in ns_load and "safetensors" in ns_load
+
+    def test_runtime_namespace_blocks_reexports_write_io_config_and_unknown_intent(self, tmp_path):
+        import pathlib
+        from types import ModuleType
+
+        import jaxforge.sandbox.namespace as ns_mod
+        from jaxforge.sandbox.backends import _encode_remote_payload
+
+        # Fail closed on unknown intents
+        with pytest.raises(ValueError, match="Unknown sandbox intent"):
+            ns_mod.get_execution_namespace(intent="unknown_intent")
+        with pytest.raises(JaxForgeExecutionError, match="Unknown sandbox intent"):
+            _encode_remote_payload("def f(): pass", "unknown_intent", "f", {})
+
+        # Non-module re-exports from dangerous stdlib/epath modules are blocked
+        raw_mod = ModuleType("jax")
+        raw_mod.Path = pathlib.Path  # type: ignore[attr-defined]
+        raw_mod.host_open = open  # type: ignore[attr-defined]
+        proxy = ns_mod._SafeModuleProxy(raw_mod, allowed_imports=frozenset({"jax"}))
+        with pytest.raises(AttributeError, match="blocked"):
+            _ = proxy.Path
+        with pytest.raises(AttributeError, match="blocked"):
+            _ = proxy.host_open
+        with pytest.raises(AttributeError, match="blocked"):
+            _ = proxy._private
+
+        # Read-only intents block numpy write methods and jax.config / jax.distributed
+        build_ns = ns_mod.get_execution_namespace(intent="build")
+        for blocked_jax_attr in ("config", "distributed", "profiler"):
+            with pytest.raises(AttributeError, match="blocked"):
+                getattr(build_ns["jax"], blocked_jax_attr)
+        for blocked_np_attr in ("fromregex", "save", "savez", "savetxt", "dump", "tofile"):
+            with pytest.raises(AttributeError, match="blocked"):
+                getattr(build_ns["np"], blocked_np_attr)
+
+        # Empty allowed_dirs=() does NOT fall back to CWD
+        with pytest.raises(PermissionError, match="escapes allowed directories"):
+            build_ns["np"].load("local.npy")
+
+        # Confined plt.gcf() and plt.gca() wrap Figure.savefig
+        saved: list[str] = []
+
+        class _Fig:
+            def savefig(self, fname, **_kw):
+                saved.append(fname)
+
+        class _Ax:
+            figure = _Fig()
+
+        fake_plt = ModuleType("matplotlib.pyplot")
+        fake_plt.savefig = lambda fname, **_kw: saved.append(fname)  # type: ignore[attr-defined]
+        fake_plt.imread = lambda fname, **_kw: fname  # type: ignore[attr-defined]
+        fake_plt.imsave = lambda fname, *_a, **_kw: saved.append(fname)  # type: ignore[attr-defined]
+        fake_plt.figure = lambda *_a, **_kw: _Fig()  # type: ignore[attr-defined]
+        fake_plt.subplots = lambda *_a, **_kw: (_Fig(), _Ax())  # type: ignore[attr-defined]
+        fake_plt.gcf = lambda *_a, **_kw: _Fig()  # type: ignore[attr-defined]
+        fake_plt.gca = lambda *_a, **_kw: _Ax()  # type: ignore[attr-defined]
+
+        orig_plt = ns_mod.plt
+        ns_mod.plt = fake_plt
+        try:
+            safe_plt = ns_mod._create_safe_pyplot((tmp_path,), frozenset({"matplotlib"}), {})
+            safe_plt.gcf().savefig("inside.png")
+            assert saved[-1] == str((tmp_path / "inside.png").resolve())
+            with pytest.raises(PermissionError, match="escapes allowed directories"):
+                safe_plt.gcf().savefig(str(tmp_path.parent / "escape.png"))
+            with pytest.raises(PermissionError, match="escapes allowed directories"):
+                safe_plt.gca().figure.savefig(str(tmp_path.parent / "escape2.png"))
+        finally:
+            ns_mod.plt = orig_plt
