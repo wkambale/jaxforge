@@ -6,6 +6,7 @@ import json
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -15,6 +16,9 @@ from jaxforge.llm.base import AbstractLLM, LLMUsage
 
 _GENAI_LOCK = threading.Lock()
 _STDLIB_URLOPEN = urllib.request.urlopen
+_MAX_HTTP_RESPONSE_BYTES = 10 * 1024 * 1024
+_TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+_MAX_TRANSIENT_RETRIES = 2
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -49,6 +53,47 @@ def _open_url_safely(req: urllib.request.Request, timeout: float) -> Any:
     if urllib.request.urlopen is not _STDLIB_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
     return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _read_bounded_response(resp: Any, max_bytes: int = _MAX_HTTP_RESPONSE_BYTES) -> bytes:
+    """Read an HTTP response up to max_bytes to prevent unbounded memory consumption."""
+    try:
+        raw = resp.read(max_bytes + 1)
+    except TypeError:
+        raw = resp.read()
+    if len(raw) > max_bytes:
+        raise JaxForgeLLMError(
+            f"LLM HTTP response exceeded maximum allowed size of {max_bytes} bytes."
+        )
+    return bytes(raw)
+
+
+def _open_and_read_with_retry(
+    req: urllib.request.Request,
+    timeout: float,
+    max_retries: int = _MAX_TRANSIENT_RETRIES,
+) -> bytes:
+    """Open an HTTP request with bounded retry/backoff on transient 429/5xx failures."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            with _open_url_safely(req, timeout=timeout) as resp:
+                return _read_bounded_response(resp)
+        except urllib.error.HTTPError as exc:
+            if exc.code in _TRANSIENT_HTTP_CODES and attempt < max_retries:
+                last_exc = exc
+                time.sleep(min(0.5 * (2**attempt), 2.0))
+                continue
+            raise
+        except urllib.error.URLError as exc:
+            if attempt < max_retries:
+                last_exc = exc
+                time.sleep(min(0.5 * (2**attempt), 2.0))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise JaxForgeLLMError("HTTP request failed without response.")
 
 
 def _extract_response_text(response: Any) -> str:
@@ -102,10 +147,10 @@ class GeminiLLM(AbstractLLM):
     def __init__(self, config: JaxForgeConfig):
         self._config = config
         self.last_usage: LLMUsage | None = None
-        self._api_key = self._resolve_api_key()
+        api_key = self._resolve_api_key()
         if genai is not None and hasattr(genai, "configure"):
             with _GENAI_LOCK:
-                genai.configure(api_key=self._api_key)
+                genai.configure(api_key=api_key)
 
     def _resolve_api_key(self) -> str:
         api_key = self._config.get_effective_api_key()
@@ -124,11 +169,14 @@ class GeminiLLM(AbstractLLM):
         schema: dict[str, Any],
     ) -> tuple[str, int, int]:
         base = (
-            self._config.base_url.rstrip("/")
+            self._config.base_url.strip().rstrip("/")
             if self._config.base_url
             else "https://generativelanguage.googleapis.com/v1beta"
         )
-        url = f"{base}/models/{model_id}:generateContent"
+        if "/" in model_id or ".." in model_id:
+            raise JaxForgeConfigError(f"Invalid Gemini model identifier: {model_id!r}")
+        encoded_model = urllib.parse.quote(model_id, safe=".-_")
+        url = f"{base}/models/{encoded_model}:generateContent"
         sys_text, contents = _split_system_and_gemini_contents(messages)
         gen_cfg: dict[str, Any] = {
             "responseMimeType": "application/json",
@@ -153,11 +201,13 @@ class GeminiLLM(AbstractLLM):
             method="POST",
         )
         try:
-            with _open_url_safely(req, timeout=self._config.timeout_seconds) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
+            raw_bytes = _open_and_read_with_retry(req, timeout=self._config.timeout_seconds)
+            body = json.loads(raw_bytes.decode("utf-8"))
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="replace")[:300] if e.fp else str(e)
             raise JaxForgeLLMError(f"Gemini HTTP {e.code}: {detail}") from e
+        except JaxForgeLLMError:
+            raise
         except Exception as e:
             raise JaxForgeLLMError(f"Gemini REST error: {e}") from e
 
@@ -198,7 +248,13 @@ class GeminiLLM(AbstractLLM):
             cfg_kwargs["response_schema"] = schema
         if sys_text:
             cfg_kwargs["system_instruction"] = sys_text
-        client = new_genai.Client(api_key=api_key)
+        http_opts: dict[str, Any] = {"timeout": int(self._config.timeout_seconds * 1000)}
+        if self._config.base_url:
+            http_opts["base_url"] = self._config.base_url.strip().rstrip("/")
+        client_kwargs: dict[str, Any] = {"api_key": api_key}
+        if hasattr(genai_types, "HttpOptions"):
+            client_kwargs["http_options"] = genai_types.HttpOptions(**http_opts)
+        client = new_genai.Client(**client_kwargs)
         response = client.models.generate_content(
             model=model_id,
             contents=contents,
@@ -284,12 +340,12 @@ class GeminiLLM(AbstractLLM):
                         request_options={"timeout": self._config.timeout_seconds},
                     )
                 return True
-            self._generate_via_rest(
-                api_key,
-                model_id,
-                [{"role": "user", "parts": ["ping"]}],
-                {"type": "object", "properties": {"ok": {"type": "boolean"}}},
-            )
+            ping_msgs = [{"role": "user", "parts": ["ping"]}]
+            ping_schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+            sdk_out = self._generate_via_google_genai(api_key, model_id, ping_msgs, ping_schema)
+            if sdk_out is not None:
+                return True
+            self._generate_via_rest(api_key, model_id, ping_msgs, ping_schema)
             return True
         except Exception:
             return False

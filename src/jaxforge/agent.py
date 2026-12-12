@@ -71,7 +71,9 @@ class JaxForge:
     ):
         self.config = config or JaxForgeConfig()
         self._llm: RouterLLM | None = None
-        self._llm_cache_key: tuple[str, str, str | None, str | None, str | None] | None = None
+        self._llm_cache_key: (
+            tuple[str, str, str | None, str | None, str | None, float, int, int] | None
+        ) = None
         self._memory = ConversationMemory()
         self._executor = SandboxExecutor()
         self._tracker: MetricsTracker = tracker or InMemoryTracker()
@@ -91,6 +93,9 @@ class JaxForge:
             self.config.fast_model_name,
             self.config.base_url,
             effective_key,
+            float(self.config.temperature),
+            int(self.config.max_output_tokens),
+            int(self.config.timeout_seconds),
         )
         if self._llm is None or self._llm_cache_key != cache_key:
             primary = create_llm(self.config)

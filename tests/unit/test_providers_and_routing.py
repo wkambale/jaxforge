@@ -275,3 +275,128 @@ class TestProvidersAndRouting:
                 OpenAICompatibleLLM(
                     JaxForgeConfig(model_name="ollama:m"), provider="ollama"
                 ).generate([{"role": "user", "parts": ["x"]}], {})
+
+    def test_provider_hardening_cache_invalidation_and_edge_cases(self, monkeypatch):
+        import urllib.error
+
+        import jaxforge as jf
+        from jaxforge.llm.gemini import _read_bounded_response
+        from jaxforge.llm.providers import (
+            _normalize_anthropic_payload,
+            _strip_json_fences,
+        )
+
+        # 1. gemini_api_key must NEVER leak to non-Google providers
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        oai_cfg = JaxForgeConfig(gemini_api_key="AIzaSecretKey", model_name="openai:gpt-5")
+        assert oai_cfg.get_effective_api_key() is None
+
+        # 2. gemini: prefix resolves to google and strips prefix cleanly
+        gem_alias = JaxForgeConfig(model_name="gemini:gemini-3.1-flash")
+        assert gem_alias.resolve_provider() == "google"
+        assert gem_alias.resolve_model_id() == "gemini-3.1-flash"
+
+        # 3. URL path injection in model_name and metadata/credential base_url rejected
+        cfg = JaxForgeConfig()
+        for bad_model in ("../evil", "gemini?key=1", "gemini#frag", "bad model"):
+            with pytest.raises(JaxForgeConfigError, match="disallowed"):
+                cfg.set({"model_name": bad_model})
+        for bad_url in (
+            "https://user:pass@api.example.com/v1",
+            "https://169.254.169.254/latest",
+            "https://metadata.google.internal/v1",
+        ):
+            with pytest.raises(JaxForgeConfigError):
+                cfg.set({"base_url": bad_url})
+
+        # 4. Unprefixed cross-provider fast_model_name clears primary key/base_url
+        cross_cfg = JaxForgeConfig(
+            provider="openai",
+            model_name="gpt-5",
+            api_key="sk-openai-secret",
+            base_url="https://oai.proxy.example.com/v1",
+        )
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        fast = create_llm(cross_cfg, model_override="claude-3-5-haiku")
+        assert isinstance(fast, AnthropicLLM)
+        with pytest.raises(JaxForgeConfigError, match="Anthropic API key"):
+            fast._headers()
+
+        # 5. Stale RouterLLM cache invalidates when temperature / tokens / timeout change
+        agent = jf.JaxForge(
+            JaxForgeConfig(api_key="sk-test", model_name="openai:gpt-5", temperature=0.2)
+        )
+        llm1 = agent._get_llm()
+        agent.config.set({"temperature": 0.8, "max_output_tokens": 1024, "timeout_seconds": 90})
+        llm2 = agent._get_llm()
+        assert llm1 is not llm2
+
+        # 6. Bounded HTTP response guard rejects oversized payloads
+        class _HugeResp:
+            def read(self, n: int = -1) -> bytes:
+                return b"x" * (n if n > 0 else 100)
+
+        with pytest.raises(JaxForgeLLMError, match="exceeded maximum"):
+            _read_bounded_response(_HugeResp(), max_bytes=16)
+
+        # 7. OpenAI reasoning models use max_completion_tokens without temperature
+        captured: list[dict] = []
+
+        def _cap_open(req, timeout=60):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": 'Sure:\n```json\n{"intent":"build","code":"1"}\n```'
+                            }
+                        }
+                    ]
+                }
+            )
+
+        with patch("urllib.request.urlopen", side_effect=_cap_open):
+            o3_llm = OpenAICompatibleLLM(
+                JaxForgeConfig(api_key="sk-test", model_name="openai:o3-mini"),
+                provider="openai",
+            )
+            parsed = o3_llm.generate([{"role": "user", "parts": ["hi"]}], {})
+            assert parsed["intent"] == "build"
+            assert "max_completion_tokens" in captured[0]
+            assert "max_tokens" not in captured[0] and "temperature" not in captured[0]
+
+        # 8. Prose-wrapped JSON extraction & Anthropic message normalization
+        assert json.loads(_strip_json_fences('Here is output: {"ok": true} done')) == {"ok": True}
+        _sys, turns = _normalize_anthropic_payload([{"role": "assistant", "parts": ["prev"]}])
+        assert turns[0]["role"] == "user"
+
+        # 9. LiteLLM wraps third-party errors & guards empty choices
+        err_litellm = MagicMock(completion=MagicMock(side_effect=RuntimeError("boom")))
+        with patch.dict("sys.modules", {"litellm": err_litellm}):
+            with pytest.raises(JaxForgeLLMError, match="litellm request failed"):
+                LiteLLMBackend(JaxForgeConfig(provider="litellm", model_name="m")).generate([], {})
+        empty_litellm = MagicMock(completion=MagicMock(return_value=SimpleNamespace(choices=[])))
+        with patch.dict("sys.modules", {"litellm": empty_litellm}):
+            with pytest.raises(JaxForgeLLMError, match="no choices"):
+                LiteLLMBackend(JaxForgeConfig(provider="litellm", model_name="m")).generate([], {})
+
+        # 10. Transient HTTP 429 triggers retry and succeeds on next attempt
+        calls = {"n": 0}
+
+        def _flaky_open(req, timeout=60):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+            return _FakeHTTPResponse(
+                {"choices": [{"message": {"content": '{"intent":"build","code":"ok"}'}}]}
+            )
+
+        with (
+            patch("urllib.request.urlopen", side_effect=_flaky_open),
+            patch("jaxforge.llm.gemini.time.sleep"),
+        ):
+            res = OpenAICompatibleLLM(
+                JaxForgeConfig(model_name="ollama:m"), provider="ollama"
+            ).generate([{"role": "user", "parts": ["hi"]}], {})
+            assert res["code"] == "ok" and calls["n"] == 2

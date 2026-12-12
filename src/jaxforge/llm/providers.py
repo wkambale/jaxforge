@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -12,7 +13,10 @@ from typing import Any, ClassVar
 from jaxforge.config import JaxForgeConfig
 from jaxforge.exceptions import JaxForgeConfigError, JaxForgeLLMError
 from jaxforge.llm.base import AbstractLLM, LLMUsage
-from jaxforge.llm.gemini import GeminiLLM, _open_url_safely
+from jaxforge.llm.gemini import GeminiLLM, _open_and_read_with_retry
+
+_FENCE_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4")
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -23,7 +27,14 @@ def _strip_json_fences(raw: str) -> str:
             lines = lines[1:]
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
-        text = "\n".join(lines).strip()
+        return "\n".join(lines).strip()
+    match = _FENCE_BLOCK_RE.search(text)
+    if match:
+        return match.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        return text[start : end + 1].strip()
     return text
 
 
@@ -83,6 +94,11 @@ def _normalize_anthropic_payload(
             f"{json.dumps(schema)}"
         )
     sys_text = "\n\n".join(p for p in sys_parts if p).strip() or None
+    if not chat_turns:
+        chat_turns = [{"role": "user", "content": sys_text or "Generate valid JSON."}]
+        sys_text = None
+    elif chat_turns[0]["role"] != "user":
+        chat_turns.insert(0, {"role": "user", "content": "Continue from the previous context."})
     return sys_text, chat_turns
 
 
@@ -102,11 +118,11 @@ def _post_json(
         method="POST",
     )
     try:
-        with _open_url_safely(req, timeout=timeout_seconds) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if not isinstance(data, dict):
-                raise JaxForgeLLMError(f"{provider_label} returned non-object response.")
-            return data
+        raw_bytes = _open_and_read_with_retry(req, timeout=timeout_seconds)
+        data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise JaxForgeLLMError(f"{provider_label} returned non-object response.")
+        return data
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")[:300] if e.fp else str(e)
         raise JaxForgeLLMError(f"{provider_label} HTTP {e.code}: {detail}") from e
@@ -131,7 +147,7 @@ class OpenAICompatibleLLM(AbstractLLM):
         self.last_usage: LLMUsage | None = None
 
     def _endpoint(self) -> str:
-        base = self._config.base_url or self.DEFAULT_BASE_URLS[self._provider]
+        base = (self._config.base_url or self.DEFAULT_BASE_URLS[self._provider]).strip()
         return f"{base.rstrip('/')}/chat/completions"
 
     def _headers(self) -> dict[str, str]:
@@ -149,20 +165,43 @@ class OpenAICompatibleLLM(AbstractLLM):
     def generate(self, messages: list[dict[str, Any]], schema: dict[str, Any]) -> dict[str, Any]:
         model_id = self._config.resolve_model_id()
         start = time.monotonic()
+        is_reasoning = self._provider == "openai" and model_id.lower().startswith(
+            _REASONING_MODEL_PREFIXES
+        )
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": _normalize_openai_messages(messages, schema=schema),
-            "temperature": self._config.temperature,
-            "max_tokens": self._config.max_output_tokens,
             "response_format": {"type": "json_object"},
         }
-        body = _post_json(
-            self._endpoint(),
-            payload,
-            self._headers(),
-            self._config.timeout_seconds,
-            self._provider,
-        )
+        if is_reasoning:
+            payload["max_completion_tokens"] = self._config.max_output_tokens
+        else:
+            payload["temperature"] = self._config.temperature
+            payload["max_tokens"] = self._config.max_output_tokens
+        try:
+            body = _post_json(
+                self._endpoint(),
+                payload,
+                self._headers(),
+                self._config.timeout_seconds,
+                self._provider,
+            )
+        except JaxForgeLLMError as exc:
+            if (
+                "HTTP 400" in str(exc)
+                and "response_format" in payload
+                and self._provider != "openai"
+            ):
+                fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
+                body = _post_json(
+                    self._endpoint(),
+                    fallback_payload,
+                    self._headers(),
+                    self._config.timeout_seconds,
+                    self._provider,
+                )
+            else:
+                raise
         choices = body.get("choices") or []
         if not choices:
             raise JaxForgeLLMError(f"{self._provider} returned no choices.")
@@ -245,7 +284,9 @@ class AnthropicLLM(AbstractLLM):
         content_blocks = body.get("content") or []
         raw_text = "".join(
             str(b.get("text", "")) for b in content_blocks if isinstance(b, dict)
-        )
+        ).strip()
+        if not raw_text:
+            raise JaxForgeLLMError("anthropic returned an empty response payload.")
         cleaned = _strip_json_fences(raw_text)
         try:
             parsed = json.loads(cleaned)
@@ -301,17 +342,23 @@ class LiteLLMBackend(AbstractLLM):
 
         model_id = self._config.resolve_model_id()
         start = time.monotonic()
-        resp = litellm.completion(
-            model=model_id,
-            messages=_normalize_openai_messages(messages, schema=schema),
-            temperature=self._config.temperature,
-            max_tokens=self._config.max_output_tokens,
-            timeout=self._config.timeout_seconds,
-            api_key=self._config.get_effective_api_key(),
-            api_base=self._config.base_url,
-            response_format={"type": "json_object"},
-        )
-        raw_text = str(resp.choices[0].message.content or "")
+        try:
+            resp = litellm.completion(
+                model=model_id,
+                messages=_normalize_openai_messages(messages, schema=schema),
+                temperature=self._config.temperature,
+                max_tokens=self._config.max_output_tokens,
+                timeout=self._config.timeout_seconds,
+                api_key=self._config.get_effective_api_key(),
+                api_base=self._config.base_url.strip() if self._config.base_url else None,
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:
+            raise JaxForgeLLMError(f"litellm request failed: {e}") from e
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+            raise JaxForgeLLMError("litellm returned no choices.")
+        raw_text = str(choices[0].message.content or "")
         cleaned = _strip_json_fences(raw_text)
         try:
             parsed = json.loads(cleaned)
@@ -375,14 +422,32 @@ class RouterLLM(AbstractLLM):
         return self._primary.is_available()
 
 
+def _infer_override_provider(model_override: str, base_provider: str) -> str:
+    """Detect if an unprefixed model_override unmistakably targets a different provider."""
+    lower = model_override.strip().lower()
+    if ":" in lower:
+        return "auto"
+    if lower.startswith(("claude", "anthropic/")):
+        return "anthropic"
+    if lower.startswith(("gpt-", "o1", "o3", "o4", "openai/")):
+        return "openai"
+    if lower.startswith("gemini"):
+        return "google"
+    if lower.startswith("openrouter/"):
+        return "openrouter"
+    if lower.startswith(("ollama/", "llama", "qwen", "deepseek", "mistral", "codellama")):
+        return "ollama"
+    return base_provider
+
+
 def create_llm(config: JaxForgeConfig, model_override: str | None = None) -> AbstractLLM:
     """Instantiate the configured LLM backend from JaxForgeConfig."""
     base_prov = config.resolve_provider()
     cfg = deepcopy(config)
     if model_override:
         cfg.model_name = model_override
-        if ":" in model_override:
-            cfg.provider = "auto"
+        inferred = _infer_override_provider(model_override, base_prov)
+        cfg.provider = inferred
     prov = cfg.resolve_provider()
     if model_override and prov != base_prov:
         # Never forward explicit credentials or custom base_url across distinct providers.
