@@ -21,22 +21,25 @@ jaxforge mcp
 | --- | --- | --- |
 | `jaxforge info` | Print package version, supported providers, and execution backends | None |
 | `jaxforge devices` | Emit discovered JAX accelerators as JSON | None |
-| `jaxforge validate <file>` | AST-validate an existing Python source file | `--intent` |
-| `jaxforge preview <prompt>` | Generate and AST-check code without execution (exports standalone packages for `build` prompts) | `--model`, `--export` |
-| `jaxforge run <prompt>` | Preview, confirm, and execute a prompt inside the configured sandbox | `--model`, `--yes` |
-| `jaxforge mcp` | Start the MCP stdio tool server | None |
+| `jaxforge validate <file>` | AST-validate an existing Python source file (size-bounded by `MAX_CODE_BYTES`) | `--intent` |
+| `jaxforge preview <prompt>` | Generate and AST-check code without execution (exports standalone packages for `build` prompts) | `--model`, `--provider`, `--framework`, `--timeout`, `--export` |
+| `jaxforge run <prompt>` | Preview, confirm, and execute a prompt inside the configured sandbox | `--model`, `--provider`, `--framework`, `--backend`, `--timeout`, `--max-memory-mb`, `--checkpoint-dir`, `--name`, `--yes` |
+| `jaxforge mcp` | Start the MCP stdio tool server (read-only by default) | `--allow-exec`, `--backend`, `--max-memory-mb` |
 
 All CLI subcommands catch validation, configuration, I/O, and interactive cancellation errors cleanly, writing concise diagnostics to `stderr` with exit status `1`.
 
 ## Model Context Protocol server
 
-`jaxforge.mcp_server` exposes three read/execution tools over stdio JSON-RPC when `mcp` extra dependencies are installed (`pip install "jaxforge[mcp]"`):
+`jaxforge.mcp_server` exposes stdio JSON-RPC tools when the optional `mcp` extra is installed (`pip install "jaxforge[mcp]"`). By default, `jaxforge mcp` starts in **read-only mode** with `auto_approve=False` and only registers inspection and validation tools:
 
-- **`tool_validate_jax_code(code, intent="build")`**: Runs `CodeValidator.validate()` and returns `{valid, error}`.
+- **`tool_validate_jax_code(code, intent="build")`**: Runs `CodeValidator.validate()` and returns `{"valid": True, "intent": intent, "message": "Validation passed."}` on success or `{"valid": False, "intent": intent, "error": "..."}` on validation failure.
 - **`tool_device_summary()`**: Returns discovered JAX devices and platform metadata.
-- **`tool_run_sandboxed_jax(code, intent="analyze_data", timeout_seconds=15.0)`**: Validates and executes code inside an isolated temporary directory (`0 < timeout_seconds <= 30.0`, non-persistent intents only, respecting `auto_approve`) without host working-directory or shell access.
 
-Register Jax Forge in any MCP client configuration:
+Pass `--allow-exec` (`jaxforge mcp --allow-exec --backend subprocess`) to opt into sandboxed execution and register the third tool:
+
+- **`tool_run_sandboxed_jax(code, intent="analyze_data", timeout_seconds=15.0)`**: Validates and executes code inside an isolated temporary directory (`0 < timeout_seconds <= 30.0`, non-persistent intents only, defaulting to the `subprocess` backend) with timeout-bounded `safe_repr()` output formatting and no host working-directory or shell access.
+
+Register Jax Forge in any MCP client configuration (read-only by default):
 
 ```json
 {
@@ -48,3 +51,5 @@ Register Jax Forge in any MCP client configuration:
   }
 }
 ```
+
+To enable sandboxed execution with memory bounds in an MCP client, pass `["mcp", "--allow-exec", "--backend", "subprocess", "--max-memory-mb", "2048"]`.
