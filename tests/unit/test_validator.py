@@ -204,3 +204,97 @@ class TestCodeValidator:
         for snippet in bad_snippets:
             with pytest.raises(JaxForgeValidationError):
                 CodeValidator.validate(snippet, "build")
+
+    def test_match_class_private_submodules_annotations_and_numpy_io_blocked(self):
+        # Safe match pattern on public attributes passes
+        good_match = (
+            "from dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Point:\n"
+            "    x: int\n"
+            "def build_model(rngs):\n"
+            "    p = Point(1)\n"
+            "    match p:\n"
+            "        case Point(x=val):\n"
+            "            return val\n"
+            "    return 0\n"
+        )
+        CodeValidator.validate(good_match, "build")
+
+        bad_cases: list[tuple[str, str]] = [
+            (
+                "build",
+                "import functools\n"
+                "def build_model(rngs):\n"
+                "    obj = list(functools.singledispatch(lambda x: x).registry.keys())[0]\n"
+                "    match functools.singledispatch:\n"
+                "        case obj(__globals__=g):\n"
+                "            return g\n"
+                "    return None\n",
+            ),
+            ("build", "from jax._src.path import Path\ndef build_model(rngs):\n    return Path\n"),
+            ("build", "import jax._src.profiler\ndef build_model(rngs):\n    return 1\n"),
+            ("build", "import jax._src.compilation_cache\ndef build_model(rngs):\n    return 1\n"),
+            ("build", "import jax.distributed\ndef build_model(rngs):\n    return 1\n"),
+            ("build", "import jax.config\ndef build_model(rngs):\n    return 1\n"),
+            (
+                "build",
+                "from equinox._serialisation import tree_serialise_leaves\n"
+                "def build_model(rngs):\n    return 1\n",
+            ),
+            (
+                "build",
+                "from grain._src.python.data_sources import ArrayRecordDataSource\n"
+                "def build_model(rngs):\n    return 1\n",
+            ),
+            (
+                "save",
+                "from orbax.checkpoint.checkpointers import StandardCheckpointer\n"
+                "def save_model(model, path):\n    return path\n",
+            ),
+            (
+                "visualize_data",
+                "from matplotlib.figure import Figure\n"
+                "def visualize_data(dataset):\n    return Figure()\n",
+            ),
+            (
+                "visualize_data",
+                "from matplotlib.image import imread\n"
+                "def visualize_data(dataset):\n    return imread('a.png')\n",
+            ),
+            (
+                "build",
+                "import numpy as np\n"
+                "def build_model(rngs):\n    return np.fromregex('/etc/passwd', '(.*)', 'U10')\n",
+            ),
+            (
+                "build",
+                "import numpy as np\n"
+                "def build_model(rngs):\n    np.array([1]).dump('/tmp/pwn.pkl')\n",
+            ),
+            (
+                "build",
+                "import numpy as np\n"
+                "def build_model(rngs):\n    np.array([1]).tofile('/tmp/pwn.bin')\n",
+            ),
+            (
+                "build",
+                "import numpy as np\n"
+                "x: np.ones((2,)) = 1\n"
+                "def build_model(rngs):\n    return x\n",
+            ),
+            (
+                "build",
+                "import numpy as np\n"
+                "def build_model(rngs: np.ones((2,))) -> np.zeros((2,)):\n    return 1\n",
+            ),
+            (
+                "build",
+                "import numpy as np\n"
+                "class M:\n    y: np.ones((2,)) = 1\n"
+                "def build_model(rngs):\n    return 1\n",
+            ),
+        ]
+        for intent, snippet in bad_cases:
+            with pytest.raises(JaxForgeValidationError):
+                CodeValidator.validate(snippet, intent)

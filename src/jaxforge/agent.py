@@ -113,6 +113,8 @@ class JaxForge:
         ckpt_dir = Path(self.config.checkpoint_dir)
         if intent in ("save", "load"):
             return (ckpt_dir,)
+        if intent in ("build", "evaluate"):
+            return ()
         return (Path.cwd(), ckpt_dir)
 
     def _record_success(
