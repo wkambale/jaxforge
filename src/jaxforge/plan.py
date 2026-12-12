@@ -12,6 +12,33 @@ import numpy as np
 
 _MAX_PROFILE_SAMPLE_ELEMENTS = 65_536
 _MAX_SEQ_CONVERT_LEN = 10_000
+_MAX_PROFILE_KEY_CHARS = 64
+
+
+def _sanitize_profile_key(key: Any) -> str:
+    cleaned = " ".join(str(key).replace("\x00", "").splitlines()).strip()
+    return cleaned[:_MAX_PROFILE_KEY_CHARS] or "key"
+
+
+def _sample_array_bounded(arr: Any, raw_shape: list[int]) -> np.ndarray[Any, Any]:
+    """Slice a bounded sample from potentially non-contiguous arrays without full-array copies."""
+    if not raw_shape:
+        return np.asarray(arr)
+    trailing = math.prod(raw_shape[1:]) if len(raw_shape) > 1 else 1
+    if trailing <= _MAX_PROFILE_SAMPLE_ELEMENTS:
+        lead_take = max(1, _MAX_PROFILE_SAMPLE_ELEMENTS // max(1, trailing))
+        lead_slice = np.asarray(arr[:lead_take])
+        return lead_slice.reshape(-1)[:_MAX_PROFILE_SAMPLE_ELEMENTS]
+    # Single leading item already exceeds sample budget; slice progressively per dimension.
+    cur: Any = arr
+    remaining = _MAX_PROFILE_SAMPLE_ELEMENTS
+    slices: list[slice | int] = []
+    for dim_idx, dim in enumerate(raw_shape):
+        if dim_idx < len(raw_shape) - 1:
+            slices.append(0)
+        else:
+            slices.append(slice(0, min(dim, remaining)))
+    return np.asarray(cur[tuple(slices)]).reshape(-1)[:_MAX_PROFILE_SAMPLE_ELEMENTS]
 
 
 def _summarize_array(arr: Any) -> dict[str, Any]:
@@ -33,8 +60,7 @@ def _summarize_array(arr: Any) -> dict[str, Any]:
             total_size = int(math.prod(raw_shape))
             if total_size > _MAX_PROFILE_SAMPLE_ELEMENTS:
                 sampled = True
-                flat_view = np.asarray(arr.reshape(-1)[:_MAX_PROFILE_SAMPLE_ELEMENTS])
-                np_sample = flat_view
+                np_sample = _sample_array_bounded(arr, raw_shape)
             else:
                 np_sample = np.asarray(arr)
         except Exception:
@@ -62,12 +88,15 @@ def _summarize_array(arr: Any) -> dict[str, Any]:
     if np_sample is not None and np.issubdtype(np_sample.dtype, np.number) and np_sample.size > 0:
         finite_mask = np.isfinite(np_sample)
         info["nan_or_inf_count"] = int(np_sample.size - int(np.sum(finite_mask)))
-        if np.any(finite_mask):
-            finite_vals = np_sample[finite_mask]
-            info["min"] = float(np.min(finite_vals))
-            info["max"] = float(np.max(finite_vals))
-        if np.issubdtype(np_sample.dtype, np.integer):
-            info["unique_values"] = len(np.unique(np_sample))
+        if np.iscomplexobj(np_sample):
+            info["complex"] = True
+        else:
+            if np.any(finite_mask):
+                finite_vals = np_sample[finite_mask]
+                info["min"] = float(np.min(finite_vals))
+                info["max"] = float(np.max(finite_vals))
+            if np.issubdtype(np_sample.dtype, np.integer):
+                info["unique_values"] = len(np.unique(np_sample))
     return info
 
 
@@ -96,7 +125,8 @@ class DatasetProfile:
             return cls(
                 kind="mapping",
                 summary={
-                    str(k): _summarize_array(v) for k, v in list(dataset.items())[:16]
+                    _sanitize_profile_key(k): _summarize_array(v)
+                    for k, v in list(dataset.items())[:16]
                 },
             )
         return cls(kind=type(dataset).__name__, summary={"value": _summarize_array(dataset)})

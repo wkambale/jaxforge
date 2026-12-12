@@ -67,6 +67,9 @@ class TestCheckpointPathContainment:
         agent = jf.JaxForge(
             jf.JaxForgeConfig(gemini_api_key="test-key", checkpoint_dir=str(ckpt_dir))
         )
+        with pytest.raises(JaxForgeCheckpointError, match="No active model"):
+            agent.save("run1/ckpt")
+        agent._current_model = {"weights": [1.0]}
         saved_path = agent.save("run1/ckpt")
         assert saved_path == str((ckpt_dir / "run1/ckpt").resolve())
         loaded = agent.load("run1/ckpt")

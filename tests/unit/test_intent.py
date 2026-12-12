@@ -40,3 +40,16 @@ class TestIntentClassifier:
             IntentClassifier.classify("")
         with pytest.raises(JaxForgeIntentError):
             IntentClassifier.classify("hello there")
+
+    def test_realistic_ml_prompts_avoid_false_data_or_viz_classification(self):
+        assert (
+            IntentClassifier.classify("Train my CNN on the MNIST dataset for 10 epochs") == "train"
+        )
+        assert IntentClassifier.classify("Evaluate my model on the test dataset") == "evaluate"
+        assert IntentClassifier.classify("Build a classifier for a tabular dataset") == "build"
+        assert (
+            IntentClassifier.classify("Build a graph neural network for node classification")
+            == "build"
+        )
+        assert IntentClassifier.classify("Train my model and validate every epoch") == "train"
+        assert IntentClassifier.classify("Build a model with 80/20 split") == "build"

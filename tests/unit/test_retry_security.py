@@ -22,6 +22,18 @@ class TestRetrySecurity:
         assert "sk-secret-token123" not in sanitized
         assert "mytoken999" not in sanitized
 
+        bare = (
+            "FileNotFoundError: /Users/bob/private/.env and C:\\Users\\bob\\creds.txt "
+            "AKIAIOSFODNN7EXAMPLE github_pat_1234567890abcdefghijklmno "
+            "OPENAI_API_KEY=secretval123"
+        )
+        red = sanitize_error_for_llm(bare)
+        assert "/Users/bob/private" not in red
+        assert "C:\\Users\\bob" not in red
+        assert "AKIAIOSFODNN7EXAMPLE" not in red
+        assert "github_pat_" not in red
+        assert "secretval123" not in red
+
     def test_build_fix_prompt_prevents_fence_breakout_and_syncs_imports(self):
         prompt = CodeFixer.build_fix_prompt(
             original_prompt="Build model",

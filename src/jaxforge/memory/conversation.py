@@ -75,6 +75,15 @@ class ConversationMemory:
     def get_current_model_state(self) -> ModelState | None:
         return self._model_history[-1] if self._model_history else None
 
+    def get_latest_model_state(self, intent: str | None = None) -> ModelState | None:
+        """Return the most recent ModelState, optionally filtered by intent."""
+        if intent is None:
+            return self.get_current_model_state()
+        for state in reversed(self._model_history):
+            if state.intent == intent:
+                return state
+        return None
+
     def to_gemini_messages(self) -> list[dict[str, Any]]:
         """Convert turns into normalized role/parts chat message dictionaries."""
         return [{"role": turn.role, "parts": [turn.content]} for turn in self._turns]

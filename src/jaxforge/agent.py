@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import math
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -59,6 +60,33 @@ def _sanitize_validation_feedback(err: JaxForgeValidationError) -> str:
     if "syntax error" in msg.lower() or "must define a top-level function" in msg.lower():
         return msg
     return "Generated code violated sandbox validation rules; use only allowed ML operations."
+
+
+def _extract_finite_score(val: Any) -> float | None:
+    """Coerce numeric or 0-d NumPy/JAX scalar metric to a finite Python float."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+    if hasattr(val, "item") and callable(val.item):
+        ndim = getattr(val, "ndim", 0)
+        if ndim == 0:
+            try:
+                scalar = val.item()
+            except Exception:
+                return None
+            if isinstance(scalar, bool) or not isinstance(scalar, (int, float)):
+                return None
+            fval = float(scalar)
+            return fval if math.isfinite(fval) else None
+    return None
+
+
+def _normalize_warnings(raw_warnings: Any) -> list[str]:
+    if isinstance(raw_warnings, list):
+        return [str(w) for w in raw_warnings]
+    return []
 
 
 class JaxForge:
@@ -156,7 +184,11 @@ class JaxForge:
         resolved_intent = intent or IntentClassifier.classify(user_prompt)
         framework = IntentClassifier.detect_framework(user_prompt, default=self.config.framework)
         profile = DatasetProfile.from_dataset(dataset) if dataset is not None else None
-        prev_state = self._memory.get_current_model_state()
+        prev_state = (
+            self._memory.get_latest_model_state("build")
+            if resolved_intent == "build"
+            else self._memory.get_current_model_state()
+        )
         allow_diff = diff_mode and resolved_intent == "build" and prev_state is not None
 
         llm = self._get_llm()
@@ -179,8 +211,7 @@ class JaxForge:
             if (prev_state is not None and resolved_intent == "build")
             else ""
         )
-        raw_warnings = response.get("warnings") or []
-        warnings = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
+        warnings = _normalize_warnings(response.get("warnings"))
         return GeneratedPlan(
             intent=resolved_intent,
             code=code,
@@ -270,7 +301,11 @@ class JaxForge:
         llm = self._get_llm()
         framework = IntentClassifier.detect_framework(user_prompt, default=self.config.framework)
         profile = DatasetProfile.from_dataset(dataset) if dataset is not None else None
-        prev_state = self._memory.get_current_model_state()
+        prev_state = (
+            self._memory.get_latest_model_state("build")
+            if intent == "build"
+            else self._memory.get_current_model_state()
+        )
         allow_diff = diff_mode and intent == "build" and prev_state is not None
 
         context = ContextBuilder.build(
@@ -308,6 +343,7 @@ class JaxForge:
                     framework=framework,
                     diff_mode=False,
                 )
+                schema = ContextBuilder.get_schema(intent, allow_diff=False)
 
             try:
                 response = llm.generate(context, schema, use_fast=(attempt > 1))
@@ -330,9 +366,7 @@ class JaxForge:
                         if (prev_state is not None and intent == "build")
                         else ""
                     ),
-                    warnings=[
-                        str(w) for w in (response.get("warnings") or []) if isinstance(w, str)
-                    ],
+                    warnings=_normalize_warnings(response.get("warnings")),
                     metadata={"raw_response": response},
                 )
 
@@ -464,7 +498,8 @@ class JaxForge:
         if dry_run:
             return result
         if isinstance(result, tuple):
-            self._current_model = result[0]
+            if len(result) >= 1:
+                self._current_model = result[0]
             if len(result) > 1 and isinstance(result[1], dict):
                 self._tracker.log_metrics(result[1])
             return cast("tuple[Any, dict[str, Any]]", result)
@@ -500,10 +535,16 @@ class JaxForge:
         metric: str = "accuracy",
         maximize: bool = True,
         candidates: int = 3,
+        approve: ApprovalCallback | None = None,
     ) -> ExperimentResult:
         """Run bounded metric-guided tree-search exploration across training variants."""
-        if candidates < 1 or candidates > 10:
-            raise ValueError("candidates must be between 1 and 10.")
+        if (
+            isinstance(candidates, bool)
+            or not isinstance(candidates, int)
+            or candidates < 1
+            or candidates > 10
+        ):
+            raise ValueError("candidates must be an integer between 1 and 10.")
         variants = (
             "Optimize for baseline clean convergence with AdamW.",
             "Explore stronger regularization and learning-rate warmup cosine decay.",
@@ -517,52 +558,59 @@ class JaxForge:
         saved_last_code = self._last_code
         saved_last_train_code = self._last_train_code
         saved_last_response = copy.deepcopy(self._last_response)
+        saved_tracker = self._tracker
 
-        for idx in range(candidates):
-            hint = variants[idx % len(variants)]
-            variant_prompt = f"{prompt} ({hint} Trial {idx + 1}/{candidates})"
-            self._current_model = saved_model
+        try:
+            for idx in range(candidates):
+                hint = variants[idx % len(variants)]
+                variant_prompt = f"{prompt} ({hint} Trial {idx + 1}/{candidates})"
+                self._current_model = saved_model
+                self._memory._turns = list(saved_turns)
+                self._memory._model_history = list(saved_history)
+                self._last_code = saved_last_code
+                self._last_train_code = saved_last_train_code
+                self._last_response = copy.deepcopy(saved_last_response)
+                self._tracker = InMemoryTracker()
+                try:
+                    model, metrics = self.train(
+                        variant_prompt, dataset=dataset, approve=approve
+                    )
+                    score = _extract_finite_score(metrics.get(metric))
+                    cand = ExperimentCandidate(
+                        index=idx + 1,
+                        prompt_variant=hint,
+                        code=self._last_code or "",
+                        description=self.explain(),
+                        metrics=metrics,
+                        score=score,
+                        model=model,
+                    )
+                except JaxForgeApprovalError:
+                    raise
+                except Exception as exc:
+                    cand = ExperimentCandidate(
+                        index=idx + 1,
+                        prompt_variant=hint,
+                        code=self._last_code or "",
+                        description="",
+                        metrics={},
+                        score=None,
+                        error=str(exc),
+                        model=None,
+                    )
+                finally:
+                    self._current_model = saved_model
+                records.append(cand)
+                if cand.score is not None and (
+                    best is None
+                    or best.score is None
+                    or (cand.score > best.score if maximize else cand.score < best.score)
+                ):
+                    best = cand
+        finally:
+            self._tracker = saved_tracker
             self._memory._turns = list(saved_turns)
             self._memory._model_history = list(saved_history)
-            self._last_code = saved_last_code
-            self._last_train_code = saved_last_train_code
-            self._last_response = copy.deepcopy(saved_last_response)
-            try:
-                model, metrics = self.train(variant_prompt, dataset=dataset)
-                raw_score = metrics.get(metric)
-                score = float(raw_score) if isinstance(raw_score, (int, float)) else None
-                cand = ExperimentCandidate(
-                    index=idx + 1,
-                    prompt_variant=hint,
-                    code=self._last_code or "",
-                    description=self.explain(),
-                    metrics=metrics,
-                    score=score,
-                    model=model,
-                )
-            except Exception as exc:
-                cand = ExperimentCandidate(
-                    index=idx + 1,
-                    prompt_variant=hint,
-                    code=self._last_code or "",
-                    description="",
-                    metrics={},
-                    score=None,
-                    error=str(exc),
-                    model=None,
-                )
-            finally:
-                self._current_model = saved_model
-            records.append(cand)
-            if cand.score is not None and (
-                best is None
-                or best.score is None
-                or (cand.score > best.score if maximize else cand.score < best.score)
-            ):
-                best = cand
-
-        self._memory._turns = list(saved_turns)
-        self._memory._model_history = list(saved_history)
 
         if best is None:
             best = records[0]
@@ -574,6 +622,8 @@ class JaxForge:
                 best.code,
                 {"intent": "train", "code": best.code, "description": best.description},
             )
+            if best.metrics:
+                self._tracker.log_metrics(best.metrics)
         else:
             self._current_model = saved_model
             self._last_code = saved_last_code
@@ -600,7 +650,13 @@ class JaxForge:
         ):
             raise JaxForgeCheckpointError(f"Invalid checkpoint name: '{name}'")
         raw = Path(cleaned)
-        if raw.is_absolute() or os.path.isabs(cleaned) or ".." in raw.parts:
+        if (
+            raw.is_absolute()
+            or os.path.isabs(cleaned)
+            or bool(raw.drive)
+            or ".." in raw.parts
+            or ".." in cleaned.replace("\\", "/").split("/")
+        ):
             raise JaxForgeCheckpointError(
                 f"Checkpoint name '{name}' must be a relative path within checkpoint_dir."
             )
@@ -617,6 +673,10 @@ class JaxForge:
     ) -> Any:
         """Save the active model checkpoint under ``name`` inside checkpoint_dir."""
         path = self._resolve_checkpoint_path(name)
+        if not dry_run and self._current_model is None:
+            raise JaxForgeCheckpointError(
+                "No active model to save. Call build() or load() first."
+            )
         result = self._generate_and_execute(
             "Save the model checkpoint to the provided path argument.",
             intent="save",
@@ -714,10 +774,18 @@ class JaxForge:
         approve: ApprovalCallback | None = None,
     ) -> Any:
         """Route a natural-language prompt automatically via IntentClassifier."""
-        if dry_run:
-            intent = IntentClassifier.classify(prompt)
-            return self.preview(prompt, intent=intent, dataset=dataset)
         intent = IntentClassifier.classify(prompt)
+        if dry_run:
+            if intent in ("save", "load") and not name:
+                raise JaxForgeCheckpointError(
+                    f"{intent.capitalize()}ing a model requires a checkpoint 'name'."
+                )
+            return self.preview(
+                prompt,
+                intent=intent,
+                dataset=dataset,
+                diff_mode=(intent == "build" and self._current_model is not None),
+            )
         if intent == "build":
             return (
                 self.modify(prompt, approve=approve)
