@@ -206,7 +206,7 @@ class TestPreviewExploreExport:
 
     @patch("jaxforge.llm.gemini.genai")
     def test_async_wrappers_work(self, mock_genai):
-        resp = MagicMock(
+        build_resp = MagicMock(
             text=json.dumps(
                 {
                     "intent": "build",
@@ -215,14 +215,55 @@ class TestPreviewExploreExport:
                 }
             )
         )
-        mock_genai.GenerativeModel.return_value.generate_content.return_value = resp
+        train_resp = MagicMock(
+            text=json.dumps(
+                {
+                    "intent": "train",
+                    "code": (
+                        "def train_model(model, dataset=None, epochs=1, learning_rate=1e-3):\n"
+                        "    return model, {'accuracy': 0.9}\n"
+                    ),
+                    "description": "async train",
+                }
+            )
+        )
+        eval_resp = MagicMock(
+            text=json.dumps(
+                {
+                    "intent": "evaluate",
+                    "code": "def evaluate_model(model, dataset=None): return {'accuracy': 0.95}\n",
+                    "description": "async eval",
+                }
+            )
+        )
+        mock_genai.GenerativeModel.return_value.generate_content.side_effect = [
+            build_resp,
+            build_resp,
+            build_resp,
+            train_resp,
+            eval_resp,
+            build_resp,
+            build_resp,
+        ]
         agent = jf.JaxForge(jf.JaxForgeConfig(gemini_api_key="test-key"))
 
+        assert callable(jf.apreview) and callable(jf.aexecute_plan) and callable(jf.abuild)
+
         async def _run():
-            plan = await agent.apreview("Build 42")
+            plan = await agent.apreview("Build 42", diff_mode=False)
             assert plan.intent == "build"
+            assert await agent.aexecute_plan(plan) == 42
             val = await agent.abuild("Build 42")
             assert val == 42
+            mod = await agent.amodify("Modify 42", use_diff=False)
+            assert mod == 42
+            trained, tmetrics = await agent.atrain("Train 42")
+            assert trained == 42 and tmetrics["accuracy"] == 0.9
+            emetrics = await agent.aevaluate("Eval 42")
+            assert emetrics["accuracy"] == 0.95
+            # Concurrent async operations serialize cleanly via session lock
+            c1, c2 = await asyncio.gather(agent.abuild("Build A"), agent.abuild("Build B"))
+            assert c1 == 42 and c2 == 42
 
         asyncio.run(_run())
 

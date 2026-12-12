@@ -35,7 +35,17 @@ __all__ = [
     "JaxForgeIntentError",
     "JaxForgeLLMError",
     "JaxForgeValidationError",
+    "abuild",
+    "aevaluate",
+    "aexecute_plan",
+    "aexplore",
+    "aload",
+    "amodify",
     "analyze_data",
+    "apreview",
+    "arun",
+    "asave",
+    "atrain",
     "build",
     "config",
     "evaluate",
@@ -80,3 +90,13 @@ preprocess_data = _default_agent.preprocess_data
 analyze_data = _default_agent.analyze_data
 visualize_data = _default_agent.visualize_data
 run = _default_agent.run
+apreview = _default_agent.apreview
+aexecute_plan = _default_agent.aexecute_plan
+abuild = _default_agent.abuild
+amodify = _default_agent.amodify
+atrain = _default_agent.atrain
+aevaluate = _default_agent.aevaluate
+aexplore = _default_agent.aexplore
+asave = _default_agent.asave
+aload = _default_agent.aload
+arun = _default_agent.arun

@@ -387,6 +387,17 @@ class TestBackendsCliMcpContrib:
         err_bad = capsys.readouterr().err
         assert "Error:" in err_bad and "Traceback" not in err_bad
 
+        huge_file = tmp_path / "huge.py"
+        huge_file.write_text("#" * 25_000, encoding="utf-8")
+        assert cli_main(["validate", str(huge_file)]) == 1
+        err_huge = capsys.readouterr().err
+        assert "maximum" in err_huge and "Traceback" not in err_huge
+
+        # CLI mcp without optional mcp package installed exits cleanly with code 1
+        assert cli_main(["mcp"]) == 1
+        err_mcp = capsys.readouterr().err
+        assert "Error:" in err_mcp and "Traceback" not in err_mcp
+
         from unittest.mock import patch
 
         from jaxforge.plan import GeneratedPlan
@@ -464,6 +475,59 @@ class TestBackendsCliMcpContrib:
             intent="load_data",
         )
         assert leak_attempt["ok"] is False
+
+        eval_res = tool_run_sandboxed_jax(
+            "def evaluate_model(model, dataset):\n    return {'ok': True}\n",
+            intent="evaluate",
+        )
+        assert eval_res["ok"] is True
+
+        # serve_stdio is read-only by default and opts into subprocess exec when allow_exec=True
+        from types import ModuleType
+
+        import jaxforge as jf
+        from jaxforge.mcp_server import serve_stdio
+
+        registered_tools: list[str] = []
+
+        class _FakeFastMCP:
+            def __init__(self, name: str):
+                self.name = name
+
+            def tool(self):
+                def _dec(fn):
+                    registered_tools.append(fn.__name__)
+                    return fn
+
+                return _dec
+
+            def run(self):
+                return None
+
+        fake_mcp_pkg = ModuleType("mcp")
+        fake_mcp_server = ModuleType("mcp.server")
+        fake_fastmcp = ModuleType("mcp.server.fastmcp")
+        fake_fastmcp.FastMCP = _FakeFastMCP  # type: ignore[attr-defined]
+        orig_auto = jf.config.auto_approve
+        orig_backend = jf.config.execution_backend
+        try:
+            with patch.dict(
+                sys.modules,
+                {
+                    "mcp": fake_mcp_pkg,
+                    "mcp.server": fake_mcp_server,
+                    "mcp.server.fastmcp": fake_fastmcp,
+                },
+            ):
+                serve_stdio(allow_exec=False)
+                assert "tool_run_sandboxed_jax" not in registered_tools
+                assert jf.config.auto_approve is False
+                registered_tools.clear()
+                serve_stdio(allow_exec=True, backend="subprocess")
+                assert "tool_run_sandboxed_jax" in registered_tools
+                assert jf.config.execution_backend == "subprocess"
+        finally:
+            jf.config.set({"auto_approve": orig_auto, "execution_backend": orig_backend})
 
         # Exporter escapes quotes/triple-quotes in description and blocks keyword package_name
         import ast
