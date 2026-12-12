@@ -74,7 +74,7 @@ class TestSandboxExecutor:
         traversal_code = (
             "import numpy as np\n"
             "def load_data():\n"
-            f"    return np.load('{outside}')\n"
+            f"    return np.load({str(outside)!r})\n"
         )
         with pytest.raises(JaxForgeExecutionError, match="escapes allowed directories"):
             self.executor.run(traversal_code, "load_data", allowed_dirs=(sandbox_dir,))

@@ -28,7 +28,10 @@ class TestCheckpointPathContainment:
         ckpt_dir.mkdir()
         outside_dir.mkdir()
         symlink_path = ckpt_dir / "link_out"
-        symlink_path.symlink_to(outside_dir)
+        try:
+            symlink_path.symlink_to(outside_dir)
+        except (OSError, NotImplementedError):
+            pytest.skip("Symlink creation is not permitted on this platform.")
 
         agent = jf.JaxForge(
             jf.JaxForgeConfig(gemini_api_key="test-key", checkpoint_dir=str(ckpt_dir))
