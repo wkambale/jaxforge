@@ -14,6 +14,7 @@ from jaxforge.codegen.validator import CodeValidator
 from jaxforge.config import SUPPORTED_BACKENDS, SUPPORTED_PROVIDERS, JaxForgeConfig
 from jaxforge.contrib.sharding import device_summary
 from jaxforge.exceptions import JaxForgeError, JaxForgeValidationError
+from jaxforge.sandbox.backends import safe_repr
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -105,7 +106,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             return reply == "y"
 
         result = agent.run(args.prompt, approve=_confirm)
-        print(repr(result))
+        print(safe_repr(result))
         return 0
 
     if args.command == "mcp":

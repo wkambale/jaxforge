@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import pickle
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -16,8 +18,10 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
-from types import FrameType, ModuleType
+from types import FrameType
 from typing import Any
+
+import numpy as np
 
 from jaxforge.codegen.validator import (
     BANNED_ATTRIBUTES,
@@ -30,6 +34,8 @@ from jaxforge.exceptions import JaxForgeConfigError, JaxForgeExecutionError
 from jaxforge.sandbox.namespace import get_execution_namespace
 
 _RESULT_MARKER = "__JAXFORGE_RESULT_B64__:"
+_WIRE_MAGIC = b"JFW1:"
+_MAX_WIRE_BYTES = 100 * 1024 * 1024
 
 _SAFE_UNPICKLE_BUILTINS = frozenset(
     {
@@ -49,93 +55,191 @@ _SAFE_UNPICKLE_BUILTINS = frozenset(
         "range",
     }
 )
-_SAFE_UNPICKLE_ROOTS = frozenset(
+_SAFE_UNPICKLE_EXACT: frozenset[tuple[str, str]] = frozenset(
     {
-        "numpy",
-        "jax",
-        "jaxlib",
-        "flax",
-        "optax",
-        "equinox",
-        "collections",
-        "types",
-        "functools",
-        "jaxforge_sandbox",
+        ("_codecs", "encode"),
+        ("collections", "OrderedDict"),
+        ("numpy", "ndarray"),
+        ("numpy", "dtype"),
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "scalar"),
     }
 )
 
 
 class _RestrictedUnpickler(pickle.Unpickler):
-    """Confined unpickler rejecting arbitrary host callables such as os.system or eval."""
+    """Confined unpickler enforcing an exact (module, name) allowlist."""
 
     def find_class(self, module: str, name: str) -> Any:
-        root = module.split(".")[0]
+        if "." in name:
+            raise pickle.UnpicklingError(
+                f"Blocked dotted attribute traversal '{module}.{name}'."
+            )
         if module == "builtins":
             if name in _SAFE_UNPICKLE_BUILTINS:
                 return super().find_class(module, name)
             raise pickle.UnpicklingError(f"Blocked unpickling of builtin '{name}'.")
-        if root == "_codecs" and name == "encode":
-            return super().find_class(module, name)
-        if root in _SAFE_UNPICKLE_ROOTS and not any(
-            module == b or module.startswith(f"{b}.") for b in BANNED_MODULE_PREFIXES
-        ):
+        if (module, name) in _SAFE_UNPICKLE_EXACT:
             return super().find_class(module, name)
         raise pickle.UnpicklingError(
             f"Blocked unpickling of untrusted class '{module}.{name}'."
         )
 
 
-def _reconstruct_nnx_envelope(obj: Any, mod_dict: dict[str, Any]) -> Any:
-    """Rehydrate ('__jaxforge_nnx_leaves__', leaves) envelopes produced on closure-heavy Flax."""
+def _reconstruct_nnx_from_leaves(
+    leaves: list[Any],
+    code: str,
+    intent: str,
+    timeout_seconds: float = 15.0,
+) -> Any:
+    """Rehydrate an nnx.Module from raw numeric leaf arrays inside a timeout-bounded namespace."""
+    if intent != "build":
+        raise RuntimeError(
+            f"Refusing host NNX leaf reconstruction outside 'build' intent (got '{intent}')."
+        )
+    if not code:
+        raise RuntimeError("Cannot reconstruct nnx.Module without validated build code.")
+    CodeValidator.validate(code, "build")
+
+    import flax.nnx as nnx
+    import jax
+    import jax.numpy as jnp
+
+    ns = get_execution_namespace(intent="build", allowed_dirs=())
+
+    def _build_host_skeleton() -> Any:
+        exec(code, ns)
+        build_fn = ns.get("build_model")
+        if not callable(build_fn):
+            raise RuntimeError("Cannot reconstruct nnx.Module without build_model in code.")
+        return build_fn(nnx.Rngs(0))
+
+    host_m = _run_with_timeout(_build_host_skeleton, timeout_seconds)
+    graphdef, state = nnx.split(host_m)
+    treedef = jax.tree_util.tree_structure(state)
+    restored = jax.tree_util.tree_unflatten(treedef, [jnp.asarray(x) for x in leaves])
+    return nnx.merge(graphdef, restored)
+
+
+def _reconstruct_nnx_envelope(
+    obj: Any, code: str, intent: str, timeout_seconds: float = 15.0
+) -> Any:
+    """Rehydrate ('__jaxforge_nnx_leaves__', leaves) envelopes safely."""
     if (
         isinstance(obj, tuple)
         and len(obj) == 2
         and obj[0] == "__jaxforge_nnx_leaves__"
         and isinstance(obj[1], list)
     ):
-        import flax.nnx as nnx
-        import jax
-        import jax.numpy as jnp
-
-        build_fn = mod_dict.get("build_model")
-        if not callable(build_fn):
-            raise RuntimeError("Cannot reconstruct nnx.Module without build_model in code.")
-        host_m = build_fn(nnx.Rngs(0))
-        graphdef, state = nnx.split(host_m)
-        treedef = jax.tree_util.tree_structure(state)
-        restored = jax.tree_util.tree_unflatten(treedef, [jnp.asarray(x) for x in obj[1]])
-        return nnx.merge(graphdef, restored)
+        return _reconstruct_nnx_from_leaves(
+            obj[1], code=code, intent=intent, timeout_seconds=timeout_seconds
+        )
     if isinstance(obj, tuple):
-        return tuple(_reconstruct_nnx_envelope(item, mod_dict) for item in obj)
+        return tuple(
+            _reconstruct_nnx_envelope(
+                item, code=code, intent=intent, timeout_seconds=timeout_seconds
+            )
+            for item in obj
+        )
     return obj
 
 
-def _safe_pickle_loads(data: bytes, code: str = "", intent: str = "build") -> Any:
-    """Deserialize sandbox output safely, registering custom sandbox classes when needed."""
-    needs_sandbox_mod = (b"jaxforge_sandbox" in data) or (b"__jaxforge_nnx_leaves__" in data)
-    prev_mod = sys.modules.get("jaxforge_sandbox")
-    mod_dict: dict[str, Any] = {}
+def _decode_wire_obj(
+    val: Any, code: str, intent: str, timeout_seconds: float = 15.0
+) -> Any:
+    """Decode non-executable JSON wire payloads back into Python/NumPy/NNX objects."""
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, list):
+        return [_decode_wire_obj(item, code, intent, timeout_seconds) for item in val]
+    if isinstance(val, dict):
+        tag = val.get("__jf_t__")
+        if tag == "float_special":
+            return float(val["v"])
+        if tag == "bytes":
+            return base64.b64decode(val["b64"])
+        if tag == "tuple":
+            return tuple(
+                _decode_wire_obj(item, code, intent, timeout_seconds) for item in val["items"]
+            )
+        if tag == "list":
+            return [_decode_wire_obj(item, code, intent, timeout_seconds) for item in val["items"]]
+        if tag == "set":
+            return {_decode_wire_obj(item, code, intent, timeout_seconds) for item in val["items"]}
+        if tag == "dict":
+            return {
+                _decode_wire_obj(k, code, intent, timeout_seconds): _decode_wire_obj(
+                    v, code, intent, timeout_seconds
+                )
+                for k, v in val["items"]
+            }
+        if tag == "ndarray":
+            dt = np.dtype(str(val["dtype"]))
+            if dt.hasobject or dt.kind == "O":
+                raise ValueError("Object-dtype arrays are blocked in sandbox wire protocol.")
+            raw = base64.b64decode(val["b64"])
+            shape = tuple(int(d) for d in val["shape"])
+            return np.frombuffer(raw, dtype=dt).reshape(shape).copy()
+        if tag == "nnx_leaves":
+            leaves = [
+                _decode_wire_obj(leaf, code, intent, timeout_seconds) for leaf in val["leaves"]
+            ]
+            return _reconstruct_nnx_from_leaves(
+                leaves, code=code, intent=intent, timeout_seconds=timeout_seconds
+            )
+        return {
+            k: _decode_wire_obj(v, code, intent, timeout_seconds) for k, v in val.items()
+        }
+    raise ValueError(f"Unsupported wire value type: {type(val).__name__}")
+
+
+def _decode_wire_bytes(
+    data: bytes, code: str = "", intent: str = "build", timeout_seconds: float = 15.0
+) -> Any:
+    """Deserialize a JFW1 non-executable JSON+ndarray wire payload safely."""
+    if len(data) > _MAX_WIRE_BYTES:
+        raise JaxForgeExecutionError(
+            f"Sandbox output payload exceeds maximum size of {_MAX_WIRE_BYTES} bytes.",
+            code=code,
+        )
+    if not data.startswith(_WIRE_MAGIC):
+        raise JaxForgeExecutionError(
+            "Sandbox output payload does not use the safe JFW1 wire format.",
+            code=code,
+        )
     try:
-        if needs_sandbox_mod and code:
-            ns = get_execution_namespace(intent=intent)
-            mod = ModuleType("jaxforge_sandbox")
-            mod.__dict__.update(ns)
-            sys.modules["jaxforge_sandbox"] = mod
-            exec(code, mod.__dict__)
-            mod_dict = mod.__dict__
-        raw_obj = _RestrictedUnpickler(io.BytesIO(data)).load()
-        return _reconstruct_nnx_envelope(raw_obj, mod_dict) if mod_dict else raw_obj
+        parsed = json.loads(data[len(_WIRE_MAGIC) :].decode("utf-8"))
+        return _decode_wire_obj(parsed, code=code, intent=intent, timeout_seconds=timeout_seconds)
     except Exception as e:
         raise JaxForgeExecutionError(
             f"Failed to deserialize sandbox result safely: {e}",
             code=code,
         ) from e
-    finally:
-        if needs_sandbox_mod:
-            if prev_mod is None:
-                sys.modules.pop("jaxforge_sandbox", None)
-            else:
-                sys.modules["jaxforge_sandbox"] = prev_mod
+
+
+def _safe_pickle_loads(
+    data: bytes, code: str = "", intent: str = "build", timeout_seconds: float = 15.0
+) -> Any:
+    """Deserialize sandbox output safely, preferring JFW1 wire format or strict unpickler."""
+    if data.startswith(_WIRE_MAGIC):
+        return _decode_wire_bytes(data, code=code, intent=intent, timeout_seconds=timeout_seconds)
+    if len(data) > _MAX_WIRE_BYTES:
+        raise JaxForgeExecutionError(
+            f"Sandbox output payload exceeds maximum size of {_MAX_WIRE_BYTES} bytes.",
+            code=code,
+        )
+    try:
+        raw_obj = _RestrictedUnpickler(io.BytesIO(data)).load()
+        return _reconstruct_nnx_envelope(
+            raw_obj, code=code, intent=intent, timeout_seconds=timeout_seconds
+        )
+    except Exception as e:
+        raise JaxForgeExecutionError(
+            f"Failed to deserialize sandbox result safely: {e}",
+            code=code,
+        ) from e
 
 
 def _encode_remote_payload(
@@ -167,76 +271,230 @@ def _encode_remote_payload(
     return base64.b64encode(raw).decode("ascii")
 
 
-def _build_self_contained_runner(payload_b64: str, out_file: str | None = None) -> str:
-    """Build a self-contained Python script requiring no preinstalled jaxforge package."""
+_WIRE_ENCODE_SNIPPET = (
+    "def _jf_encode(v, _nnx=None, _jax=None, _np=None):\n"
+    "    if v is None or isinstance(v, (bool, int, str)):\n"
+    "        return v\n"
+    "    if isinstance(v, float):\n"
+    "        if math.isfinite(v):\n"
+    "            return v\n"
+    "        return {'__jf_t__': 'float_special', 'v': repr(v)}\n"
+    "    if isinstance(v, bytes):\n"
+    "        return {'__jf_t__': 'bytes', 'b64': base64.b64encode(v).decode('ascii')}\n"
+    "    if isinstance(v, tuple):\n"
+    "        return {'__jf_t__': 'tuple', 'items': [_jf_encode(i, _nnx, _jax, _np) for i in v]}\n"
+    "    if isinstance(v, list):\n"
+    "        return {'__jf_t__': 'list', 'items': [_jf_encode(i, _nnx, _jax, _np) for i in v]}\n"
+    "    if isinstance(v, set):\n"
+    "        return {'__jf_t__': 'set', 'items': [_jf_encode(i, _nnx, _jax, _np) for i in v]}\n"
+    "    if isinstance(v, dict):\n"
+    "        return {'__jf_t__': 'dict', 'items': [\n"
+    "            [_jf_encode(k, _nnx, _jax, _np), _jf_encode(val, _nnx, _jax, _np)]\n"
+    "            for k, val in v.items()\n"
+    "        ]}\n"
+    "    if _np is not None and isinstance(v, _np.generic):\n"
+    "        return _jf_encode(v.item(), _nnx, _jax, _np)\n"
+    "    _is_arr = _np is not None and (\n"
+    "        isinstance(v, _np.ndarray)\n"
+    "        or (hasattr(v, 'shape') and hasattr(v, 'dtype') and hasattr(v, '__array__'))\n"
+    "    )\n"
+    "    if _is_arr:\n"
+    "        arr = _np.ascontiguousarray(_np.asarray(v))\n"
+    "        if arr.dtype.hasobject or arr.dtype.kind == 'O':\n"
+    "            raise ValueError('Object-dtype arrays cannot be returned from sandbox.')\n"
+    "        return {\n"
+    "            '__jf_t__': 'ndarray',\n"
+    "            'dtype': str(arr.dtype),\n"
+    "            'shape': list(arr.shape),\n"
+    "            'b64': base64.b64encode(arr.tobytes()).decode('ascii'),\n"
+    "        }\n"
+    "    if _nnx is not None and isinstance(v, _nnx.Module):\n"
+    "        _st = _nnx.state(v)\n"
+    "        _lvs = [\n"
+    "            _jf_encode(_np.asarray(x), _nnx, _jax, _np)\n"
+    "            for x in _jax.tree_util.tree_leaves(_st)\n"
+    "        ]\n"
+    "        return {'__jf_t__': 'nnx_leaves', 'leaves': _lvs}\n"
+    "    raise TypeError(f'Unsupported isolated sandbox return type: {type(v).__name__}')\n"
+)
+
+
+def _build_self_contained_runner(
+    payload_b64: str,
+    out_file: str | None = None,
+    result_marker: str | None = None,
+) -> str:
+    """Build a self-contained proxied Python runner emitting non-executable JFW1 wire output."""
+    marker = result_marker or _RESULT_MARKER
     sink_stmt = (
-        f"open({out_file!r}, 'wb').write(_out_bytes)\n"
+        f"    with open({out_file!r}, 'wb') as _f:\n        _f.write(_out_bytes)\n"
         if out_file
-        else f"print({_RESULT_MARKER!r} + base64.b64encode(_out_bytes).decode('ascii'))\n"
+        else (
+            "    sys.stdout.write('\\n' + "
+            f"{marker!r} + base64.b64encode(_out_bytes).decode('ascii') + '\\n')\n"
+        )
     )
+    indented_enc = "\n".join("    " + ln for ln in _WIRE_ENCODE_SNIPPET.splitlines()) + "\n"
     return (
-        "import base64, builtins, pickle, sys, types\n"
-        f"_payload = pickle.loads(base64.b64decode({payload_b64!r}))\n"
-        "_allowed = set(_payload['allowed_imports'])\n"
-        "_banned_prefixes = tuple(_payload['banned_prefixes'])\n"
-        "_banned_attrs = set(_payload['banned_attrs'])\n"
-        "def _safe_imp(name, globals=None, locals=None, fromlist=(), level=0):\n"
-        "    if level != 0:\n"
-        "        raise ImportError('Relative imports are not allowed.')\n"
-        "    root = name.split('.')[0]\n"
-        "    _bad = any(name == p or name.startswith(p + '.') for p in _banned_prefixes)\n"
-        "    if root not in _allowed or _bad:\n"
-        "        raise ImportError(f'Import {name!r} is not allowed.')\n"
-        "    for sym in (fromlist or ()):\n"
-        "        if sym == '*' or sym in _banned_attrs:\n"
-        "            raise ImportError(f'Import {sym!r} is not allowed.')\n"
-        "    return builtins.__import__(name, globals, locals, fromlist, level)\n"
-        "_safe_builtins = {\n"
-        "    k: getattr(builtins, k) for k in (\n"
-        "        'print','range','len','enumerate','zip','map','filter','sorted','reversed',\n"
-        "        'min','max','sum','abs','round','int','float','str','bool','list','dict',\n"
-        "        'tuple','set','isinstance','hasattr','repr','True','False','None',\n"
-        "        '__build_class__','Exception','ValueError','TypeError','RuntimeError',\n"
-        "        'KeyError','PermissionError'\n"
-        "    ) if hasattr(builtins, k)\n"
-        "}\n"
-        "_safe_builtins['__import__'] = _safe_imp\n"
-        "_mod = types.ModuleType('jaxforge_sandbox')\n"
-        "_mod.__dict__['__builtins__'] = _safe_builtins\n"
-        "for _alias, _pkg in (('jax','jax'),('jnp','jax.numpy'),('flax','flax'),"
-        "('nnx','flax.nnx'),('optax','optax'),('np','numpy')):\n"
-        "    try:\n"
-        "        _m = __import__(_pkg, fromlist=['*'])\n"
-        "        _mod.__dict__[_alias] = _m\n"
-        "    except ImportError:\n"
-        "        pass\n"
-        "sys.modules['jaxforge_sandbox'] = _mod\n"
-        "exec(_payload['code'], _mod.__dict__)\n"
-        "_res = _mod.__dict__[_payload['fn_name']](**_payload['call_args'])\n"
-        "def _pack(v):\n"
-        "    try:\n"
-        "        pickle.dumps(v)\n"
-        "        return v\n"
-        "    except Exception:\n"
-        "        if 'nnx' in _mod.__dict__ and isinstance(v, _mod.__dict__['nnx'].Module):\n"
-        "            _jax = _mod.__dict__['jax']\n"
-        "            _np = _mod.__dict__['np']\n"
-        "            _nnx = _mod.__dict__['nnx']\n"
-        "            _lvs = [_np.asarray(x) for x in _jax.tree_util.tree_leaves(_nnx.state(v))]\n"
-        "            return ('__jaxforge_nnx_leaves__', _lvs)\n"
-        "        if isinstance(v, tuple):\n"
-        "            return tuple(_pack(i) for i in v)\n"
-        "        raise\n"
-        "_out_bytes = pickle.dumps(_pack(_res))\n"
+        "def _jf_main():\n"
+        "    import base64, builtins, json, math, pickle, sys, types, weakref\n"
+        f"    _payload = pickle.loads(base64.b64decode({payload_b64!r}))\n"
+        "    _allowed = set(_payload['allowed_imports'])\n"
+        "    _banned_prefixes = tuple(_payload['banned_prefixes'])\n"
+        "    _banned_attrs = set(_payload['banned_attrs'])\n"
+        "    _blocked_mod_attrs = {\n"
+        "        'sys','os','io','builtins','subprocess','pathlib','shutil',\n"
+        "        'socket','ctypes','importlib','pickle','marshal','tempfile',\n"
+        "        'glob','multiprocessing'\n"
+        "    }\n"
+        "    _blocked_val_mods = (\n"
+        "        'os','posix','nt','sys','io','subprocess','pathlib','etils.epath',\n"
+        "        'shutil','importlib','pickle','marshal','ctypes','socket','urllib',\n"
+        "        'http','tempfile','glob'\n"
+        "    )\n"
+        "    _proxy_state = weakref.WeakKeyDictionary()\n"
+        "    def _bad_path(p):\n"
+        "        if any(seg.startswith('_') for seg in p.split('.') if seg):\n"
+        "            return True\n"
+        "        return any(p == b or p.startswith(b + '.') for b in _banned_prefixes)\n"
+        "    class _MiniProxy(types.ModuleType):\n"
+        "        def __init__(self, target, overrides=None, blocked=()):\n"
+        "            super().__init__(target.__name__)\n"
+        "            _proxy_state[self] = (target, dict(overrides or {}), frozenset(blocked))\n"
+        "        def __getattr__(self, name):\n"
+        "            if (\n"
+        "                name.startswith('_')\n"
+        "                or name in _blocked_mod_attrs\n"
+        "                or name in _banned_attrs\n"
+        "            ):\n"
+        "                raise AttributeError(f'Attribute {name!r} is blocked in sandbox.')\n"
+        "            target, overrides, blocked = _proxy_state[self]\n"
+        "            dotted = f'{target.__name__}.{name}'\n"
+        "            if name in blocked or _bad_path(dotted):\n"
+        "                raise AttributeError(f'Attribute {name!r} is blocked in sandbox.')\n"
+        "            if name in overrides:\n"
+        "                return overrides[name]\n"
+        "            attr = getattr(target, name)\n"
+        "            if isinstance(attr, types.ModuleType):\n"
+        "                if isinstance(attr, _MiniProxy):\n"
+        "                    return attr\n"
+        "                aroot = attr.__name__.split('.')[0]\n"
+        "                if aroot not in _allowed or _bad_path(attr.__name__):\n"
+        "                    raise AttributeError(\n"
+        "                        f'Module {attr.__name__!r} is blocked in sandbox.'\n"
+        "                    )\n"
+        "                return _MiniProxy(attr)\n"
+        "            amod = getattr(attr, '__module__', '') or ''\n"
+        "            if any(amod == p or amod.startswith(p + '.') for p in _blocked_val_mods):\n"
+        "                raise AttributeError(f'Attribute {name!r} is blocked in sandbox.')\n"
+        "            return attr\n"
+        "        def __setattr__(self, k, v):\n"
+        "            raise AttributeError('Sandbox module proxies are read-only.')\n"
+        "        def __delattr__(self, k):\n"
+        "            raise AttributeError('Sandbox module proxies are read-only.')\n"
+        "    _safe_mods = {}\n"
+        "    _raw_mods = {}\n"
+        "    for _alias, _pkg in (('jax','jax'),('jnp','jax.numpy'),('flax','flax'),\n"
+        "            ('nnx','flax.nnx'),('optax','optax'),('np','numpy')):\n"
+        "        try:\n"
+        "            _m = builtins.__import__(_pkg, fromlist=['*'])\n"
+        "            _raw_mods[_alias] = _m\n"
+        "        except ImportError:\n"
+        "            pass\n"
+        "    if 'np' in _raw_mods:\n"
+        "        _raw_np = _raw_mods['np']\n"
+        "        def _safe_np_load(file, *a, allow_pickle=False, **kw):\n"
+        "            if allow_pickle or (len(a) >= 2 and bool(a[1])):\n"
+        "                raise PermissionError('allow_pickle=True is blocked.')\n"
+        "            if len(a) < 2:\n"
+        "                kw['allow_pickle'] = False\n"
+        "            return _raw_np.load(file, *a, **kw)\n"
+        "        _safe_mods['numpy'] = _MiniProxy(_raw_np, overrides={'load': _safe_np_load})\n"
+        "    if 'jnp' in _raw_mods:\n"
+        "        _safe_mods['jax.numpy'] = _MiniProxy(_raw_mods['jnp'])\n"
+        "    if 'jax' in _raw_mods:\n"
+        "        _ov = {'numpy': _safe_mods['jax.numpy']} if 'jax.numpy' in _safe_mods else {}\n"
+        "        _blk = ('profiler', 'distributed', 'config')\n"
+        "        _safe_mods['jax'] = _MiniProxy(_raw_mods['jax'], overrides=_ov, blocked=_blk)\n"
+        "    if 'nnx' in _raw_mods:\n"
+        "        _safe_mods['flax.nnx'] = _MiniProxy(_raw_mods['nnx'])\n"
+        "    if 'flax' in _raw_mods:\n"
+        "        _ov = {'nnx': _safe_mods['flax.nnx']} if 'flax.nnx' in _safe_mods else {}\n"
+        "        _safe_mods['flax'] = _MiniProxy(_raw_mods['flax'], overrides=_ov)\n"
+        "    if 'optax' in _raw_mods:\n"
+        "        _safe_mods['optax'] = _MiniProxy(_raw_mods['optax'])\n"
+        "    def _safe_imp(name, globals=None, locals=None, fromlist=(), level=0):\n"
+        "        if level != 0:\n"
+        "            raise ImportError('Relative imports are not allowed.')\n"
+        "        root = name.split('.')[0]\n"
+        "        if root not in _allowed or _bad_path(name):\n"
+        "            raise ImportError(f'Import {name!r} is not allowed.')\n"
+        "        for sym in (fromlist or ()):\n"
+        "            if (\n"
+        "                sym == '*'\n"
+        "                or sym.startswith('_')\n"
+        "                or sym in _banned_attrs\n"
+        "                or sym in _blocked_mod_attrs\n"
+        "                or _bad_path(f'{name}.{sym}')\n"
+        "            ):\n"
+        "                raise ImportError(f'Import {sym!r} is not allowed.')\n"
+        "        if root in _safe_mods:\n"
+        "            if '.' in name and name not in _safe_mods:\n"
+        "                builtins.__import__(name, globals, locals, (), level)\n"
+        "            if not fromlist:\n"
+        "                return _safe_mods[root]\n"
+        "            if name in _safe_mods:\n"
+        "                return _safe_mods[name]\n"
+        "            cur = _safe_mods[root]\n"
+        "            for part in name.split('.')[1:]:\n"
+        "                cur = getattr(cur, part)\n"
+        "            return cur\n"
+        "        mod = builtins.__import__(name, globals, locals, fromlist, level)\n"
+        "        return _MiniProxy(mod) if isinstance(mod, types.ModuleType) else mod\n"
+        "    _safe_builtins = {\n"
+        "        k: getattr(builtins, k) for k in (\n"
+        "            'print','range','len','enumerate','zip','map','filter','sorted','reversed',\n"
+        "            'min','max','sum','abs','round','int','float','str','bool','list','dict',\n"
+        "            'tuple','set','isinstance','hasattr','repr','True','False','None',\n"
+        "            '__build_class__','Exception','ValueError','TypeError','RuntimeError',\n"
+        "            'KeyError','PermissionError'\n"
+        "        ) if hasattr(builtins, k)\n"
+        "    }\n"
+        "    _safe_builtins['__import__'] = _safe_imp\n"
+        "    _ns = {'__builtins__': _safe_builtins, '__name__': 'jaxforge_sandbox'}\n"
+        "    for _alias, _pkg in (('jax','jax'),('jnp','jax.numpy'),('flax','flax'),\n"
+        "            ('nnx','flax.nnx'),('optax','optax'),('np','numpy')):\n"
+        "        if _pkg in _safe_mods:\n"
+        "            _ns[_alias] = _safe_mods[_pkg]\n"
+        "    exec(_payload['code'], _ns)\n"
+        "    _res = _ns[_payload['fn_name']](**_payload['call_args'])\n"
+        + indented_enc
+        + "    _encoded = _jf_encode(\n"
+        + "        _res, _raw_mods.get('nnx'), _raw_mods.get('jax'), _raw_mods.get('np')\n"
+        + "    )\n"
+        + f"    _out_bytes = {_WIRE_MAGIC!r} + json.dumps(\n"
+        + "        _encoded, allow_nan=False\n"
+        + "    ).encode('utf-8')\n"
         + sink_stmt
+        + "_jf_main()\n"
     )
 
 
-def _decode_stdout_result(stdout_text: str, code: str, intent: str) -> Any:
+def _decode_stdout_result(
+    stdout_text: str,
+    code: str,
+    intent: str,
+    marker: str | None = None,
+    timeout_seconds: float = 15.0,
+) -> Any:
+    expected_marker = marker or _RESULT_MARKER
     for line in reversed(stdout_text.splitlines()):
-        if line.startswith(_RESULT_MARKER):
-            b64_part = line[len(_RESULT_MARKER) :].strip()
-            return _safe_pickle_loads(base64.b64decode(b64_part), code=code, intent=intent)
+        if line.startswith(expected_marker):
+            b64_part = line[len(expected_marker) :].strip()
+            raw = base64.b64decode(b64_part)
+            return _decode_wire_bytes(
+                raw, code=code, intent=intent, timeout_seconds=timeout_seconds
+            )
     raise JaxForgeExecutionError(
         "Isolated sandbox completed without emitting a valid result payload.",
         code=code,
@@ -280,6 +538,19 @@ def _run_with_timeout(fn: Callable[[], Any], timeout_seconds: float) -> Any:
     return result_box[0]
 
 
+def safe_repr(obj: Any, timeout_seconds: float = 2.0, max_chars: int = 4096) -> str:
+    """Compute a timeout-bounded, truncated repr() so untrusted __repr__ cannot hang the host."""
+    try:
+        rendered = str(_run_with_timeout(lambda: repr(obj), timeout_seconds))
+    except _SandboxTimeoutError:
+        return f"<{type(obj).__name__}: repr timed out>"
+    except Exception as exc:
+        return f"<{type(obj).__name__}: repr failed ({type(exc).__name__})>"
+    if len(rendered) > max_chars:
+        return rendered[:max_chars] + "... [truncated]"
+    return rendered
+
+
 class ExecutionBackend(ABC):
     """Interface for sandboxed JAX code execution environments."""
 
@@ -311,6 +582,13 @@ class ThreadSandboxBackend(ExecutionBackend):
         timeout_seconds: float,
         max_memory_mb: int | None = None,
     ) -> Any:
+        if max_memory_mb is not None:
+            warnings.warn(
+                "ThreadSandboxBackend cannot enforce max_memory_mb; use subprocess or docker.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        deadline = time.monotonic() + timeout_seconds
         namespace = get_execution_namespace(intent=intent, allowed_dirs=allowed_dirs)
         try:
             _run_with_timeout(lambda: exec(code, namespace), timeout_seconds)
@@ -329,8 +607,15 @@ class ThreadSandboxBackend(ExecutionBackend):
                 code=code,
             )
 
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise JaxForgeExecutionError(
+                f"Execution timed out after {timeout_seconds}s",
+                code=code,
+                attempts=1,
+            )
         try:
-            return _run_with_timeout(lambda: namespace[fn_name](**call_args), timeout_seconds)
+            return _run_with_timeout(lambda: namespace[fn_name](**call_args), remaining)
         except (_SandboxTimeoutError, TimeoutError, Exception) as e:
             tb = traceback.format_exc()
             raise JaxForgeExecutionError(
@@ -360,7 +645,7 @@ class SubprocessSandboxBackend(ExecutionBackend):
             for d in (allowed_dirs if allowed_dirs is not None else (Path.cwd(),))
         ]
         runner = (
-            "import pickle, resource, sys, types\n"
+            "import base64, json, math, pickle, resource, sys\n"
             "from pathlib import Path\n"
             "from jaxforge.sandbox.namespace import get_execution_namespace\n"
             "payload = pickle.loads(Path(sys.argv[1]).read_bytes())\n"
@@ -384,25 +669,12 @@ class SubprocessSandboxBackend(ExecutionBackend):
             "        sys.stderr.write('JAXFORGE_RLIMIT_UNSUPPORTED\\n')\n"
             "ns = get_execution_namespace(intent=payload['intent'], "
             "allowed_dirs=tuple(payload['allowed_dirs']))\n"
-            "mod = types.ModuleType('jaxforge_sandbox')\n"
-            "mod.__dict__.update(ns)\n"
-            "sys.modules['jaxforge_sandbox'] = mod\n"
-            "exec(payload['code'], mod.__dict__)\n"
-            "res = mod.__dict__[payload['fn_name']](**payload['call_args'])\n"
-            "def _pack(v):\n"
-            "    try:\n"
-            "        pickle.dumps(v)\n"
-            "        return v\n"
-            "    except Exception:\n"
-            "        import flax.nnx as _nnx, jax as _jax, numpy as _np\n"
-            "        if isinstance(v, _nnx.Module):\n"
-            "            _st = _nnx.state(v)\n"
-            "            leaves = [_np.asarray(x) for x in _jax.tree_util.tree_leaves(_st)]\n"
-            "            return ('__jaxforge_nnx_leaves__', leaves)\n"
-            "        if isinstance(v, tuple):\n"
-            "            return tuple(_pack(i) for i in v)\n"
-            "        raise\n"
-            "Path(sys.argv[2]).write_bytes(pickle.dumps(_pack(res)))\n"
+            "exec(payload['code'], ns)\n"
+            "res = ns[payload['fn_name']](**payload['call_args'])\n"
+            "import flax.nnx as _nnx, jax as _jax, numpy as _np\n"
+            + _WIRE_ENCODE_SNIPPET
+            + f"Path(sys.argv[2]).write_bytes({_WIRE_MAGIC!r} + "
+            "json.dumps(_jf_encode(res, _nnx, _jax, _np), allow_nan=False).encode('utf-8'))\n"
         )
         with tempfile.TemporaryDirectory(prefix="jaxforge_subproc_") as tmp:
             in_path = Path(tmp) / "in.pkl"
@@ -464,7 +736,9 @@ class SubprocessSandboxBackend(ExecutionBackend):
                     code=code,
                     attempts=1,
                 )
-            return _safe_pickle_loads(out_path.read_bytes(), code=code, intent=intent)
+            return _decode_wire_bytes(
+                out_path.read_bytes(), code=code, intent=intent, timeout_seconds=timeout_seconds
+            )
 
 
 class DockerSandboxBackend(ExecutionBackend):
@@ -565,7 +839,9 @@ class DockerSandboxBackend(ExecutionBackend):
                     code=code,
                     attempts=1,
                 )
-            return _safe_pickle_loads(host_out.read_bytes(), code=code, intent=intent)
+            return _decode_wire_bytes(
+                host_out.read_bytes(), code=code, intent=intent, timeout_seconds=timeout_seconds
+            )
 
 
 class E2BSandboxBackend(ExecutionBackend):
@@ -590,7 +866,10 @@ class E2BSandboxBackend(ExecutionBackend):
             ) from e
         CodeValidator.validate(code, intent)
         payload_b64 = _encode_remote_payload(code, intent, fn_name, call_args)
-        runner_script = _build_self_contained_runner(payload_b64, out_file=None)
+        marker = f"__JAXFORGE_RESULT_{secrets.token_hex(16)}__:"
+        runner_script = _build_self_contained_runner(
+            payload_b64, out_file=None, result_marker=marker
+        )
         with Sandbox(timeout=int(timeout_seconds)) as sandbox:
             execution = sandbox.run_code(runner_script)
             if getattr(execution, "error", None):
@@ -606,7 +885,13 @@ class E2BSandboxBackend(ExecutionBackend):
                 if isinstance(stdout_chunks, list)
                 else str(getattr(execution, "text", "") or "")
             )
-            return _decode_stdout_result(stdout_text, code=code, intent=intent)
+            return _decode_stdout_result(
+                stdout_text,
+                code=code,
+                intent=intent,
+                marker=marker,
+                timeout_seconds=timeout_seconds,
+            )
 
 
 class ModalSandboxBackend(ExecutionBackend):
@@ -641,7 +926,10 @@ class ModalSandboxBackend(ExecutionBackend):
             ) from e
         CodeValidator.validate(code, intent)
         payload_b64 = _encode_remote_payload(code, intent, fn_name, call_args)
-        runner_script = _build_self_contained_runner(payload_b64, out_file=None)
+        marker = f"__JAXFORGE_RESULT_{secrets.token_hex(16)}__:"
+        runner_script = _build_self_contained_runner(
+            payload_b64, out_file=None, result_marker=marker
+        )
         app = modal.App.lookup("jaxforge-sandbox", create_if_missing=True)
         image = self._get_image(modal)
         sb = modal.Sandbox.create(
@@ -660,7 +948,13 @@ class ModalSandboxBackend(ExecutionBackend):
                 code=code,
                 attempts=1,
             )
-        return _decode_stdout_result(sb.stdout.read(), code=code, intent=intent)
+        return _decode_stdout_result(
+            sb.stdout.read(),
+            code=code,
+            intent=intent,
+            marker=marker,
+            timeout_seconds=timeout_seconds,
+        )
 
 
 def create_backend(

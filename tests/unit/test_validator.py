@@ -294,6 +294,16 @@ class TestCodeValidator:
                 "class M:\n    y: np.ones((2,)) = 1\n"
                 "def build_model(rngs):\n    return 1\n",
             ),
+            (
+                "build",
+                "class M:\n    def __del__(self):\n        pass\n"
+                "def build_model(rngs):\n    return M()\n",
+            ),
+            (
+                "build",
+                "class M:\n    def __reduce__(self):\n        return (int, (1,))\n"
+                "def build_model(rngs):\n    return M()\n",
+            ),
         ]
         for intent, snippet in bad_cases:
             with pytest.raises(JaxForgeValidationError):
