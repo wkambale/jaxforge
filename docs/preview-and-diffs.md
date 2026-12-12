@@ -1,6 +1,6 @@
 # Preview and diffs
 
-Instead of blindly executing model-generated Python code, Jax Forge defaults to an inspect-first workflow built around `GeneratedPlan`, `approve` callbacks, `DatasetProfile`, and unified diff patching.
+Instead of forcing blind execution of model-generated Python code, Jax Forge supports an inspect-first workflow built around `GeneratedPlan`, `approve` callbacks, `DatasetProfile`, and unified diff patching. By default, `JaxForgeConfig.auto_approve` is `True` so interactive `build()`, `modify()`, `train()`, and `run()` calls execute directly; set `auto_approve=False` or call `preview()` / `dry_run=True` whenever you want mandatory review before execution.
 
 ## Preview before execution
 
@@ -16,6 +16,8 @@ print(plan.code)
 
 model = jf.execute_plan(plan)
 ```
+
+`execute_plan(plan)` automatically resolves default build arguments (Flax NNX `rngs`, Equinox `key`, or zero-argument `build_model()`) and injects the active session model for `train`, `evaluate`, and `save` plans when `runtime_args` is omitted.
 
 In Jupyter and IPython notebooks, `GeneratedPlan` implements `_repr_html_()` to render intent metadata, validation status, optional diffs, warnings, and formatted source automatically.
 

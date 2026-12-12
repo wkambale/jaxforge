@@ -99,12 +99,12 @@ Full hosted documentation is published at [wkambale.github.io/jaxforge](https://
 - [Export and checkpoints](docs/export-and-checkpoints.md): Standalone project export, Orbax persistence, and Safetensors loading.
 - [Execution backends](docs/backends.md): Thread, subprocess resource limits, Docker, E2B, and Modal isolation.
 - [Distributed sharding](docs/sharding.md): Device discovery, meshes, and `NamedSharding` rules.
-- [Asynchronous support](docs/async.md): Non-blocking session wrappers (`apreview`, `abuild`, `atrain`, `aevaluate`).
-- [CLI and MCP server](docs/cli-and-mcp.md): Terminal commands and Model Context Protocol tool integration.
+- [Asynchronous support](docs/async.md): Non-blocking session and top-level wrappers (`apreview`, `aexecute_plan`, `abuild`, `atrain`, `aevaluate`, `aexplore`, `asave`, `aload`, `arun`).
+- [CLI and MCP server](docs/cli-and-mcp.md): Terminal commands and read-only-by-default Model Context Protocol tool integration.
 - [API reference](docs/api-reference.md): Public functions, `GeneratedPlan`, execution backends, and contrib helpers.
 - [Architecture internals](docs/architecture.md): Multi-provider routing, AST validation, sandbox backends, and memory.
 - [Security protocol](docs/security.md): AST rules, import scoping, runtime proxies, path confinement, and timeout enforcement.
 
-## License and contributing
+## License, security, and contributing
 
-Read the [contribution guidelines](CONTRIBUTING.md) before opening issues or pull requests. Distributed under the MIT License; see [LICENSE](LICENSE) for full terms.
+Read the [contribution guidelines](CONTRIBUTING.md), [code of conduct](CODE_OF_CONDUCT.md), and [security policy](SECURITY.md) before opening issues, security reports, or pull requests. Distributed under the MIT License; see [LICENSE](LICENSE) for full terms.

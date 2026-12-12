@@ -4,7 +4,7 @@ Once you have prototyped and tuned a model in Jax Forge, you can persist checkpo
 
 ## Exporting a standalone package
 
-`jf.export_project()` writes generated build, training, and evaluation modules into an isolated Python project layout with packaging metadata and smoke tests:
+`jf.export_project()` writes generated build, training, and evaluation modules into an isolated Python project layout with packaging metadata, a project `README.md`, and smoke tests (passing `overwrite=True` when updating an existing non-empty target directory):
 
 ```python
 import jaxforge as jf
@@ -43,4 +43,4 @@ All checkpoint names are resolved relative to the configured checkpoint root. Pa
 
 ## Optional Equinox and Safetensors support
 
-When generating Equinox architectures (`framework="equinox"`) or restoring weights from `.safetensors` archives, Jax Forge validates allowed imports and applies confined directory checks on `safetensors` loaders inside the sandbox namespace.
+When generating Equinox architectures (`framework="equinox"`) or saving and restoring weights with `.safetensors` archives, Jax Forge validates allowed imports and applies confined directory checks on `safetensors` calls inside the sandbox namespace (`save_file` is blocked during `load`).

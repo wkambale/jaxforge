@@ -188,7 +188,8 @@ Generate code to visualize or plot a dataset with matplotlib.
 Rules:
 - The function must be named `visualize_data`.
 - Signature: `visualize_data(dataset: Any) -> Any`
-- Use matplotlib.pyplot Natives cleanly inside confined working directories.
+- Use matplotlib.pyplot in non-interactive headless mode inside confined directories,
+  and return the generated figure or saved path.
 - Only import from: jax, jax.numpy, numpy, math, typing, matplotlib, matplotlib.pyplot as plt.
 
 Respond ONLY with JSON matching:

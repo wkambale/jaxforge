@@ -21,4 +21,6 @@ site/
 .DS_Store
 # Application output
 jax_gemini_checkpoints/
+jaxforge_checkpoints/
+jaxforge_runs/
 *.log

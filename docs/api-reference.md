@@ -12,7 +12,7 @@ Atomically validates and applies updates on `JaxForgeConfig`.
 - `provider` *(str)*: `"auto"`, `"google"`, `"openai"`, `"anthropic"`, `"ollama"`, `"openrouter"`, or `"litellm"` (Default: `"auto"`).
 - `model_name` *(str)*: Target model or `provider:model` prefix spec (Default: `"gemini-3.1-pro"`).
 - `fast_model_name` *(str | None)*: Optional faster model used for retry repairs (Default: `None`).
-- `api_key` / `gemini_api_key` *(str | None)*: API key (reads matching env var when unset).
+- `api_key` / `gemini_api_key` *(str | None)*: API key (`gemini_api_key` is scoped to the `google` provider; reads matching env var when unset).
 - `base_url` *(str | None)*: Optional HTTP(S) base URL for Ollama, vLLM, or custom proxies.
 - `framework` *(str)*: `"flax"`, `"equinox"`, or `"auto"` (Default: `"flax"`).
 - `execution_backend` *(str)*: `"thread"`, `"subprocess"`, `"docker"`, `"e2b"`, or `"modal"` (Default: `"thread"`).
@@ -36,19 +36,19 @@ Generates and AST-validates code without executing it, returning a `GeneratedPla
 
 ### `jf.build` / `jf.modify` / `jf.train` / `jf.evaluate` / `jf.run`
 
-All primary execution methods accept `dry_run: bool = False` and `approve: Callable[[GeneratedPlan], bool] | None = None` for inspect-first gates, and async variants `abuild`, `amodify`, `atrain`, `aevaluate`, and `apreview` on `JaxForge`.
+All primary execution methods accept `dry_run: bool = False` and `approve: Callable[[GeneratedPlan], bool] | None = None` for inspect-first gates, and expose top-level and session-level async wrappers (`apreview`, `aexecute_plan`, `abuild`, `amodify`, `atrain`, `aevaluate`, `aexplore`, `asave`, `aload`, `arun`).
 
 ---
 
-### `jf.explore(prompt: str, dataset: Any, metric: str = "accuracy", maximize: bool = True, candidates: int = 3) -> ExperimentResult`
+### `jf.explore(prompt: str, dataset: Any, metric: str = "accuracy", maximize: bool = True, candidates: int = 3, approve: Callable[[GeneratedPlan], bool] | None = None) -> ExperimentResult`
 
 Runs bounded branching trials across optimization strategies and promotes the highest-scoring candidate model.
 
 ---
 
-### `jf.export_project(output_dir: str | Path, package_name: str = "generated_model") -> Path`
+### `jf.export_project(output_dir: str | Path, package_name: str = "generated_model", overwrite: bool = False) -> Path`
 
-Writes generated `model.py`, optional `train.py` and `eval.py`, `pyproject.toml`, and `tests/test_smoke.py` into `output_dir`.
+Writes generated `model.py`, optional `train.py` and `eval.py`, `pyproject.toml`, `README.md`, and `tests/test_smoke.py` into `output_dir`. Raises `FileExistsError` if `output_dir` already exists as a non-empty directory unless `overwrite=True`.
 
 ---
 
@@ -56,7 +56,7 @@ Writes generated `model.py`, optional `train.py` and `eval.py`, `pyproject.toml`
 
 - `jf.save(name)` and `jf.load(name)`: Confined Orbax/Safetensors persistence inside `checkpoint_dir`.
 - `jf.load_data()`, `jf.preprocess_data()`, `jf.analyze_data()`, `jf.visualize_data()`: Confined dataset operations profiled automatically by `DatasetProfile`.
-- `jf.explain()`, `jf.show_code()`, `jf.usage_summary()`, `jf.reset()`: Inspection, token/latency accounting, and session reset.
+- `jf.explain()`, `jf.show_code()`, `jf.usage_summary()`, `agent.tracker`, `jf.reset()`: Inspection, token/latency accounting, experiment metric tracking, and session reset.
 
 ---
 
